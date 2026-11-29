@@ -619,7 +619,8 @@ async fn reconcile_file_blob_provider<A>(
         }
         provider.reconcile_active_from_live()
     })
-    .await {
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             tracing::debug!(err = %e, provider = %label, "live-credential reconcile skipped")
@@ -2257,11 +2258,10 @@ mod tests {
         }
 
         fn delete(&self, provider: &str, account: &str, field: &str) -> subswap_core::Result<()> {
-            self.0.lock().unwrap().remove(&(
-                provider.into(),
-                account.into(),
-                field.into(),
-            ));
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(provider.into(), account.into(), field.into()));
             Ok(())
         }
     }
