@@ -88,6 +88,8 @@ GUI/小组件按秒级重绘轮询时应加 `--no-metrics`：计数器会随 60 
 
 `status --refresh` 是给客户端冷启动 / 回前台等**显式用户动作**使用的按需检查，不是给轮询或 Widget 使用的新后台节奏。它会先只读扫描本机已登录的各 runtime 凭据（与默认入口同构的本地发现，`Pi` 同步 `auth.json` 全量 slot，不装扩展、macOS 默认不弹窗读钥匙串），再复用默认入口的渐进采集与共享协调器检查 quota；新鲜缓存直接命中，过期或缺失项并发检查，同 Provider 串行；真实请求仍服从最小间隔、Provider 下限、跨进程 coalescing、失败退避与服务端 `Retry-After`。完成后输出的 `StatusSnapshot` schema 与普通 `status` 完全一致，且仍保留每个账号原始 `cached_at`。该 flag 不运行 AutoSwap、不启动 daemon，也不会写回任何外部 runtime 的登录态；因此只读查询设备也能做到即装即用而不会切号。旧 CLI 不支持此 flag，客户端应回退到普通 `status`。
 
+Interactive `subswap` renders the saved account list and valid cached quota before live account discovery, then updates in place as new quota results arrive. Piped output and the existing JSON commands still produce one final result. Clients that need incremental results can explicitly use `status --json --refresh --stream`: stdout is newline-delimited schema-1 snapshots, starting with the local cache and continuing only when visible status data changes. Consumers may keep the last complete line if collection is interrupted. The existing `status --json` and `status --json --refresh` contracts are unchanged, including for Corral and widgets.
+
 同样地，`subswapd` 每轮也会为全部已支持的 runtime（Claude、Codex、Kimi、Cursor、OpenCode、Command Code、Antigravity、Pi）自动发现尚未入池的新本地登录与 slot（`Pi` 同步全量 slot；macOS `Claude` 遵循相同无钥匙串弹窗原则），无需预先手动执行 `subswap login`。
 
 ### Automatic swap safety

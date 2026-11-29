@@ -2042,6 +2042,15 @@ fn default_entry_auto_swaps_exhausted_commandcode() {
 
 #[test]
 fn status_refresh_collects_without_auto_swap() {
+    assert_refresh_without_auto_swap(false);
+}
+
+#[test]
+fn status_stream_starts_with_cache_then_emits_each_observation_without_swapping() {
+    assert_refresh_without_auto_swap(true);
+}
+
+fn assert_refresh_without_auto_swap(stream: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let mut bodies = HashMap::new();
     bodies.insert(
@@ -2071,14 +2080,42 @@ fn status_refresh_collects_without_auto_swap() {
 
     // 缓存已清空：只有 --refresh 真经共享采集器拿到新观测，输出才可能是 ready。
     // 即使 active 已明确耗尽且候选健康，这个显式读取入口也绝不能像默认入口一样切号。
-    let stdout = assert_success(
-        isolated_subswap(&tmp)
-            .args(["status", "--json", "--no-metrics", "--refresh"])
-            .env("SUBSWAP_COMMANDCODE_BASE", server.base_url())
-            .output()
-            .unwrap(),
-    );
-    let snapshot: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let mut command = isolated_subswap(&tmp);
+    command
+        .args(["status", "--json", "--no-metrics", "--refresh"])
+        .env("SUBSWAP_COMMANDCODE_BASE", server.base_url());
+    if stream {
+        command.arg("--stream");
+    }
+    let stdout = assert_success(command.output().unwrap());
+    let snapshot: serde_json::Value = if stream {
+        let mut frames = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        for ready in 0..2 {
+            let frame = frames.next().expect("missing incremental status snapshot");
+            assert_eq!(frame["schema_version"], 1);
+            let accounts = frame["accounts"].as_array().unwrap();
+            assert_eq!(
+                accounts
+                    .iter()
+                    .filter(|a| a["cached_at"].is_string())
+                    .count(),
+                ready
+            );
+            assert!(accounts
+                .iter()
+                .any(|a| a["id"] == exhausted_id && a["active"] == true));
+        }
+        let final_frame = frames.next().expect("missing final status snapshot");
+        assert!(
+            frames.next().is_none(),
+            "unchanged snapshots must not be emitted"
+        );
+        final_frame
+    } else {
+        serde_json::from_str(&stdout).unwrap()
+    };
     assert_eq!(snapshot["schema_version"], 1);
     assert!(snapshot.get("request_metrics").is_none());
     let accounts = snapshot["accounts"].as_array().unwrap();

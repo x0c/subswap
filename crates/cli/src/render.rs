@@ -21,6 +21,7 @@ use unicode_width::UnicodeWidthChar;
 pub struct InlineRenderer {
     enabled: bool,
     rendered_lines: usize,
+    last_output: String,
 }
 
 impl InlineRenderer {
@@ -28,6 +29,7 @@ impl InlineRenderer {
         Self {
             enabled,
             rendered_lines: 0,
+            last_output: String::new(),
         }
     }
 
@@ -37,12 +39,19 @@ impl InlineRenderer {
         auto_lines: &[AutoLine],
     ) -> Result<()> {
         let output = render_to_string(snapshots, auto_lines, self.enabled);
-        if self.enabled && self.rendered_lines > 0 {
-            print!("\x1b[{}A\x1b[J", self.rendered_lines);
+        if self.enabled && self.last_output == output {
+            return Ok(());
         }
-        print!("{output}");
-        io::stdout().flush()?;
-        self.rendered_lines = rendered_line_count(&output, terminal_width());
+        let mut out = io::stdout().lock();
+        if self.enabled && self.rendered_lines > 0 {
+            write!(out, "\x1b[{}A\x1b[J", self.rendered_lines)?;
+        }
+        out.write_all(output.as_bytes())?;
+        out.flush()?;
+        if self.enabled {
+            self.rendered_lines = rendered_line_count(&output, terminal_width());
+            self.last_output = output;
+        }
         Ok(())
     }
 }

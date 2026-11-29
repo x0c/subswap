@@ -151,6 +151,13 @@ impl QuotaCache {
         Ok(())
     }
 
+    /// 返回最近一次成功观测的原始时间，即使其所有窗口已过期。
+    pub fn observed_at(&self, provider: &str, account_id: &str) -> Option<DateTime<Utc>> {
+        self.entries
+            .get(&cache_key(provider, account_id))
+            .map(|entry| entry.cached_at)
+    }
+
     /// 获取仍有效的缓存快照，已过期的窗口被过滤。
     /// 若所有窗口都过期或无缓存，返回 None。
     pub fn get(&self, provider: &str, account_id: &str) -> Option<ValidEntry> {
