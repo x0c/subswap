@@ -1,10 +1,10 @@
 //! `subswap`（无参）默认入口，以及写操作成功后的状态面。
 //!
-//! 默认入口：sync_local_active → 先渲染骨架 → 并发拉 quota 渐进刷新 → per-provider AutoSwapPolicy → 最终渲染。
+//! 默认入口：先渲染缓存 → sync_local_active → 并发拉 quota 渐进刷新 → per-provider AutoSwapPolicy。
 //! 写操作收尾：[`print_status_overview`] 只展示当前 registry，不 sync、不 AutoSwap、不拉 daemon。
 //! 详见 docs/design/ARCHITECTURE.md §3.1、§3.3.1。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -17,27 +17,31 @@ use futures::FutureExt;
 use subswap_core::quota_schedule::{fetch_state_for_observation, ScheduleConfig};
 use subswap_core::{
     auto_decide, collect_quota, collect_quota_at, is_authentication_failure, paths::AppPaths,
-    settings, AccountId, AccountWithQuotas, AuditEvent, AuditLog, PolicyConfig, PolicyDecision,
-    ProviderRegistry, ProviderSnapshot, Quota, QuotaCache, QuotaFetchState, QuotaReading,
+    settings, AccountId, AccountRegistry, AccountWithQuotas, AuditEvent, AuditLog, PolicyConfig,
+    PolicyDecision, ProviderRegistry, ProviderSnapshot, Quota, QuotaCache, QuotaFetchState,
+    QuotaPoolSemantics, QuotaReading,
 };
 
 use crate::app::AppContext;
+use crate::cmd::status::StatusStream;
 use crate::daemon_spawn::ensure_daemon_running;
 use crate::render::{compact_error, compact_policy_reason, AutoLine, AutoLineKind, InlineRenderer};
 
-pub async fn run(ctx: &AppContext, json: bool) -> Result<()> {
-    // 1. 自动 import 本地激活账号（如果没记录过）；客户端明明登录着但同步失败的，
-    //    收集成提示行随最终渲染一起打出来，不再静默吞掉。
-    let mut auto_lines: Vec<AutoLine> = sync_local_active(ctx).await;
-
-    // 2. 先输出账号骨架，再随 quota 请求完成原地刷新。
-    // JSON 模式强制走非交互路径（不渲染 ANSI 骨架），最后统一以 JSON 输出。
+pub async fn run(json: bool) -> Result<()> {
     let interactive = !json && io::stdout().is_terminal();
-    let mut snapshots = build_loading_snapshots(&ctx.providers).await;
     let mut renderer = InlineRenderer::new(interactive);
     if interactive {
-        renderer.render(&snapshots, &auto_lines)?;
+        match tokio::task::spawn_blocking(read_cached_overview).await? {
+            Ok(cached) if !cached.is_empty() => renderer.render(&cached, &[])?,
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "cached overview unavailable"),
+        }
     }
+
+    // 首帧不等待 Provider 初始化或本地登录发现。自动决策仍只看发现后的账号。
+    let ctx = tokio::task::spawn_blocking(AppContext::build).await??;
+    let mut auto_lines = sync_local_active(&ctx).await;
+    let mut snapshots = build_loading_snapshots(&ctx.providers).await;
     let cfg = PolicyConfig::default();
     let cache_path = quota_cache_path();
     fill_quotas_progressively(
@@ -50,11 +54,8 @@ pub async fn run(ctx: &AppContext, json: bool) -> Result<()> {
         &mut snapshots,
         Some(&cfg),
         &mut auto_lines,
-        if interactive {
-            Some(&mut renderer)
-        } else {
-            None
-        },
+        interactive.then_some(&mut renderer),
+        None,
     )
     .await?;
 
@@ -78,6 +79,34 @@ pub async fn run(ctx: &AppContext, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// 只读磁盘上的现有账号和有效缓存，只用于交互首帧，不参与自动决策。
+fn read_cached_overview() -> Result<Vec<ProviderSnapshot>> {
+    let paths = AppPaths::resolve_readonly()?;
+    let registry = AccountRegistry::new(paths.registry_file());
+    let cache = QuotaCache::load(&paths.quota_cache_file());
+    let schedule = ScheduleConfig::from_settings(&settings::current().quota);
+    let now = Utc::now();
+    let mut groups = BTreeMap::<String, Vec<AccountWithQuotas>>::new();
+    for account in registry.load()? {
+        let provider = account.provider.clone();
+        let mut row = AccountWithQuotas {
+            account,
+            quotas: Vec::new(),
+            fetch_state: QuotaFetchState::Loading,
+        };
+        merge_cached_state(&mut row, &cache, &provider, &schedule, now);
+        groups.entry(provider).or_default().push(row);
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(provider, accounts)| ProviderSnapshot {
+            provider,
+            accounts,
+            pool_semantics: QuotaPoolSemantics::Stacked,
+        })
+        .collect())
+}
+
 /// 账号池写操作成功后回到与默认入口同一张余量表。
 ///
 /// 只读当前 registry：不 `sync_local_active`（避免刚删的号被导回）、不 AutoSwap
@@ -93,11 +122,8 @@ pub async fn print_status_overview(ctx: &AppContext) -> Result<()> {
     collect_current_quotas(
         ctx,
         &mut snapshots,
-        if interactive {
-            Some(&mut renderer)
-        } else {
-            None
-        },
+        interactive.then_some(&mut renderer),
+        None,
     )
     .await?;
     renderer.render(&snapshots, &[])?;
@@ -109,10 +135,13 @@ pub async fn print_status_overview(ctx: &AppContext) -> Result<()> {
 /// 先做只读运行时、仅更新 Subswap 账号池的本地登录发现（不装 Pi 扩展、macOS 默认不弹钥匙串），
 /// 再由共享协调器执行缓存节流、跨进程合并、Provider 下限与失败退避；不 AutoSwap、不拉 daemon。
 /// 调用方随后经普通 `status` 导出同一快照结构。
-pub async fn refresh(ctx: &AppContext) -> Result<()> {
+pub async fn refresh(ctx: &AppContext, stream: Option<&StatusStream>) -> Result<()> {
     let _ = sync_local_active(ctx).await;
+    if let Some(stream) = stream {
+        stream.emit().await?;
+    }
     let mut snapshots = build_loading_snapshots(&ctx.providers).await;
-    collect_current_quotas(ctx, &mut snapshots, None).await
+    collect_current_quotas(ctx, &mut snapshots, None, stream).await
 }
 
 /// 对当前 registry 做不触发切换的渐进采集；交互调用方可复用同一渲染器。
@@ -120,6 +149,7 @@ async fn collect_current_quotas(
     ctx: &AppContext,
     snapshots: &mut [ProviderSnapshot],
     renderer: Option<&mut InlineRenderer>,
+    stream: Option<&StatusStream>,
 ) -> Result<()> {
     let mut auto_lines = Vec::new();
     let cache_path = quota_cache_path();
@@ -134,6 +164,7 @@ async fn collect_current_quotas(
         None,
         &mut auto_lines,
         renderer,
+        stream,
     )
     .await
 }
@@ -557,6 +588,7 @@ async fn fill_quotas_progressively(
     auto_swap: Option<&PolicyConfig>,
     auto_lines: &mut Vec<AutoLine>,
     mut renderer: Option<&mut InlineRenderer>,
+    stream: Option<&StatusStream>,
 ) -> Result<()> {
     let registry = ctx.registry;
     let audit = ctx.audit;
@@ -662,19 +694,29 @@ async fn fill_quotas_progressively(
                 })
                 .and_then(|inner| inner.map_err(|e| e.to_string()));
                 drop(permit);
-                let _ = tx
+                if tx
                     .send(QuotaUpdate {
                         provider: provider_for_update,
                         account_id: account_for_update,
                         result,
                     })
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
     }
     drop(tx);
 
     while let Some(update) = rx.recv().await {
+        if let Some(stream) = stream {
+            stream.emit().await?;
+        }
+        if auto_swap.is_none() && renderer.is_none() && ctx.observer.is_none() {
+            continue;
+        }
         let provider = update.provider.clone();
         let account_id = update.account_id.clone();
         // 协调器可能刚写了本轮真实结果；按账号重读缓存用于失败回退与更新事件比较。
@@ -1221,9 +1263,16 @@ mod tests {
                 cache_path: &cache_path,
                 observer: None,
             };
-            fill_quotas_progressively(&fill_ctx, &mut snapshots, Some(&cfg), &mut auto_lines, None)
-                .await
-                .unwrap();
+            fill_quotas_progressively(
+                &fill_ctx,
+                &mut snapshots,
+                Some(&cfg),
+                &mut auto_lines,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             (snapshots, auto_lines)
         });
 
@@ -1300,7 +1349,7 @@ mod tests {
             cache_path: &cache_path,
             observer: None,
         };
-        fill_quotas_progressively(&fill_ctx, &mut snapshots, None, &mut auto_lines, None)
+        fill_quotas_progressively(&fill_ctx, &mut snapshots, None, &mut auto_lines, None, None)
             .await
             .unwrap();
 
@@ -1370,9 +1419,16 @@ mod tests {
                 cache_path: &cache_path,
                 observer: None,
             };
-            fill_quotas_progressively(&fill_ctx, &mut snapshots, Some(&cfg), &mut auto_lines, None)
-                .await
-                .unwrap();
+            fill_quotas_progressively(
+                &fill_ctx,
+                &mut snapshots,
+                Some(&cfg),
+                &mut auto_lines,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             (snapshots, auto_lines)
         });
 
@@ -1459,9 +1515,16 @@ mod tests {
                 cache_path: &cache_path,
                 observer: Some(&applied_tx),
             };
-            fill_quotas_progressively(&fill_ctx, &mut snapshots, Some(&cfg), &mut auto_lines, None)
-                .await
-                .unwrap();
+            fill_quotas_progressively(
+                &fill_ctx,
+                &mut snapshots,
+                Some(&cfg),
+                &mut auto_lines,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             (snapshots, auto_lines)
         });
 

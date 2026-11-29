@@ -12,11 +12,12 @@
 //! - 不输出疑似密钥的 label；API Key 类账号改用端点 host 或通用安全标签。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use subswap_core::{
     paths::AppPaths, request_metrics, settings, Account, AccountId, AccountRegistry, Quota,
     QuotaCache, QuotaStatus, QuotaWindow,
@@ -98,19 +99,48 @@ struct StatusQuota {
     pool: Option<String>,
 }
 
-/// 额度缓存文件中只读需要的原始观测时间。
-///
-/// `QuotaCache::get` 会过滤 reset 已过期的窗口；过滤后仍要保留原始观测时间，避免把
-/// 「查过但窗口已 reset」伪装成「从未查过」。key 与 `QuotaCache` 的磁盘格式一致。
-#[derive(Debug, Default, Deserialize)]
-struct RawQuotaCache {
-    #[serde(default)]
-    entries: BTreeMap<String, RawCachedEntry>,
+/// 显式流式状态接口：每行一个完整快照，跳过仅打包时间变化的帧。
+#[derive(Default)]
+pub struct StatusStream {
+    last: Arc<Mutex<Option<serde_json::Value>>>,
+    include_metrics: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawCachedEntry {
-    cached_at: DateTime<Utc>,
+impl StatusStream {
+    pub fn new(include_metrics: bool) -> Self {
+        Self {
+            include_metrics,
+            ..Self::default()
+        }
+    }
+
+    pub async fn emit(&self) -> Result<()> {
+        let last = Arc::clone(&self.last);
+        let include_metrics = self.include_metrics;
+        tokio::task::spawn_blocking(move || {
+            let mut frame = serde_json::to_value(build_snapshot(include_metrics)?)?;
+            let body = frame
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("invalid status snapshot"))?;
+            let generated_at = body.remove("generated_at");
+            let mut last = last
+                .lock()
+                .map_err(|_| anyhow::anyhow!("status stream lock poisoned"))?;
+            if last.as_ref() == Some(&frame) {
+                return Ok(());
+            }
+            *last = Some(frame.clone());
+            if let Some(generated_at) = generated_at {
+                frame["generated_at"] = generated_at;
+            }
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(&mut out, &frame)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            Ok(())
+        })
+        .await?
+    }
 }
 
 pub async fn run(json: bool, include_metrics: bool) -> Result<()> {
@@ -129,9 +159,7 @@ fn build_snapshot(include_metrics: bool) -> Result<StatusSnapshot> {
     // 只读入口：不触发目录创建。全新 home 也必须返回空快照。
     let paths = AppPaths::resolve_readonly()?;
     let registry = AccountRegistry::new(paths.registry_file());
-    let cache_path = paths.quota_cache_file();
-    let cache = QuotaCache::load(&cache_path);
-    let raw = raw_cache(&cache_path);
+    let cache = QuotaCache::load(&paths.quota_cache_file());
     let current = match settings::load_from(&paths.config_file()) {
         Ok(current) => current,
         Err(error) => {
@@ -156,7 +184,6 @@ fn build_snapshot(include_metrics: bool) -> Result<StatusSnapshot> {
         for account in provider_accounts {
             accounts.push(status_account(
                 &cache,
-                &raw,
                 account.clone(),
                 &display_name,
                 now,
@@ -184,7 +211,6 @@ fn build_snapshot(include_metrics: bool) -> Result<StatusSnapshot> {
 
 fn status_account(
     cache: &QuotaCache,
-    raw: &RawQuotaCache,
     account: Account,
     provider_display_name: &str,
     now: DateTime<Utc>,
@@ -195,10 +221,7 @@ fn status_account(
     let failure = cache.failure(&provider, &id);
     let error = failure.map(|failure| compact_error(&failure.error));
     // 原始观测时间：成功缓存写盘时记录，不随窗口 reset 或读取次数变化。
-    let observed_at = raw
-        .entries
-        .get(&cache_key(&provider, &id))
-        .map(|entry| entry.cached_at);
+    let observed_at = cache.observed_at(&provider, &id);
     let valid = cache.get(&provider, &id);
 
     let (fetch_state, cached_at, quotas) = match valid {
@@ -324,17 +347,6 @@ fn short_window_slug(window: QuotaWindow) -> String {
 fn is_fresh(now: DateTime<Utc>, observed_at: DateTime<Utc>, stale_after_ms: i64) -> bool {
     let age_ms = now.signed_duration_since(observed_at).num_milliseconds();
     age_ms >= 0 && age_ms < stale_after_ms
-}
-
-fn raw_cache(path: &Path) -> RawQuotaCache {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn cache_key(provider: &str, account_id: &str) -> String {
-    format!("{provider}::{account_id}")
 }
 
 /// Provider 只读展示名。

@@ -221,6 +221,9 @@ enum Cmd {
         /// Check quotas through the shared collector before printing; never swaps accounts.
         #[arg(long)]
         refresh: bool,
+        /// Emit cached and changed snapshots as newline-delimited JSON.
+        #[arg(long, requires_all = ["json", "refresh"])]
+        stream: bool,
     },
 
     /// Import local data from legacy account stores.
@@ -255,6 +258,7 @@ async fn main() -> Result<()> {
     if let Some(Cmd::Status {
         no_metrics,
         refresh: false,
+        ..
     }) = cli.cmd
     {
         return cmd::status::run(cli.json, !no_metrics).await;
@@ -265,13 +269,28 @@ async fn main() -> Result<()> {
         tracing::warn!(err = %e, "load config failed; using built-in defaults");
     }
 
-    let ctx = AppContext::build()?;
+    let stream = match &cli.cmd {
+        Some(Cmd::Status {
+            no_metrics,
+            stream: true,
+            ..
+        }) => {
+            let stream = cmd::status::StatusStream::new(!no_metrics);
+            stream.emit().await?;
+            Some(stream)
+        }
+        _ => None,
+    };
+    if cli.cmd.is_none() && cli.target.is_none() {
+        return cmd::default::run(cli.json).await;
+    }
+    let ctx = tokio::task::spawn_blocking(AppContext::build).await??;
 
     match cli.cmd {
         None => match cli.target.as_deref() {
             // 快捷 `subswap <id|N>`：与 `subswap swap <id|N>` 完全同语义（含 --json 回执）。
             Some(target) => cmd::swap::run(&ctx, Some(target), cli.json, true).await,
-            None => cmd::default::run(&ctx, cli.json).await,
+            None => unreachable!("default entry handled before CLI context initialization"),
         },
         Some(Cmd::AddApi {
             provider,
@@ -337,9 +356,13 @@ async fn main() -> Result<()> {
         Some(Cmd::Status {
             no_metrics,
             refresh: true,
+            ..
         }) => {
-            cmd::default::refresh(&ctx).await?;
-            cmd::status::run(cli.json, !no_metrics).await
+            cmd::default::refresh(&ctx, stream.as_ref()).await?;
+            if stream.is_none() {
+                cmd::status::run(cli.json, !no_metrics).await?;
+            }
+            Ok(())
         }
         Some(Cmd::Status { .. }) => {
             unreachable!("read-only status handled before CLI context initialization")

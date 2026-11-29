@@ -87,16 +87,13 @@ Codex / Kimi / OpenCode API Key / Command Code 使用 `providers/common` 的文�
 ### 3.1 `subswap`（无参默认入口）
 
 ```
-① sync_local_active
-   └─ claude/codex/kimi/cursor/opencode/opencode-api-key/commandcode/pi 同步当前本地账号
-      （读各原生客户端登录状态，upsert registry；失败静默跳过）
+① Interactive terminal: render saved accounts and valid cached quota from disk before provider initialization.
 
-② build_loading_snapshots
-   └─ 只读 registry，立即渲染账号骨架；quota 显示 loading
+② Discover local logins, then build the current account snapshot for collection and AutoSwap.
 
 ③ fill_quotas_progressively（并发）
    ├─ N 个 query_quota 并发；每个账号返回后刷新对应行
-   ├─ 单个 Provider 的账号全部返回后，立即对该 Provider 跑 AutoSwapPolicy
+   ├─ Re-evaluate AutoSwap as account results arrive, only using confirmed observations.
    └─ 如需切换：Provider.activate(to) → write audit → 标记当前快照 active
       （交互终端渐进刷新；非交互/管道只输出最终状态）
 
@@ -356,7 +353,7 @@ provider / cli / daemon 禁止硬编码阈值、时间窗口、百分比。
 
 CLI 与 daemon 共用持久 `quota_cache.json`。新鲜度 < `settings.quota.min_refresh_interval_ms`（默认 90 秒）复用；之外拉实时，失败可带时间戳显示 stale。限制请求频率，不把旧结果伪装成实时。
 
-显式 `status --refresh` 是客户端打开 / 回前台时的按需采集入口：复用 `build_loading_snapshots` 与 `fill_quotas_progressively`（`auto_swap=None`），完成后交给普通 `status` 输出同一 `StatusSnapshot`。它不 `sync_local_active`、不 AutoSwap、不拉 daemon；普通 `status` 仍在 settings/AppContext 之前走纯只读分流。Widget、周期快照与 relay publication 不得携带 `--refresh`。
+[Explicit foreground status collection](../CLI.md#只读状态快照status) discovers local accounts and reuses the shared collector with AutoSwap disabled. Its optional stream reads the same persisted state as ordinary `status` after discovery and each completed account; neither streaming nor reading cache changes scheduling. Widget, periodic, and headless relay reads remain read-only.
 
 ### Shared quota collection (adopted 2026-10-24)
 
