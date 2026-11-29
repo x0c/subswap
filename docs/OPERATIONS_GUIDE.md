@@ -4,7 +4,11 @@
 
 ## 客户端打开时的显式额度刷新（2026-11-09）
 
-`status --refresh` 只供客户端打开 / 回前台等显式动作使用；普通 `status` 仍是纯只读入口。该路径复用默认入口的共享采集协调器，但不 `sync_local_active`、不 AutoSwap、不拉 daemon。完整契约见 [CLI.md](CLI.md) 与 [ARCHITECTURE.md](design/ARCHITECTURE.md)。
+`status --refresh` 只供客户端打开 / 回前台等显式动作使用；普通 `status` 仍是纯只读入口。显式刷新可发现本机登录并更新 Subswap 的注册表，不切换原生客户端账号，也不启动 daemon。完整契约见 [CLI.md](CLI.md) 与 [ARCHITECTURE.md](design/ARCHITECTURE.md)。
+
+### Cached-first query verification (2026-11-29)
+
+The installed macOS CLI showed its first cached quota in about 9 ms from a PTY, compared with 122 ms for the previous installed binary in an adjacent run. The new command rendered three subsequent updates. These are first-visible observations from the local account pool; final completion still depends on provider latency and request throttles. The existing Corral quota plugin parsed the unchanged read-only schema. The stream regression uses local HTTP fixtures and checks cached-first order, incremental observation, omission of metrics when requested, and no account swap.
 
 本机交付提交为 `8d0697c`。`cargo check --workspace`、`cargo test --workspace` 与 `cargo build --locked --release -p subswap-cli -p subswap-daemon` 全部通过。新增隔离回归同时证明：空缓存会真实采集，active 已耗尽且候选健康时也不会发生自动切换；普通 `status_readonly` 的九项回归全部保持通过。
 
