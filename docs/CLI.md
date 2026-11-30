@@ -180,6 +180,8 @@ Pi 火山账号写 Pi 的 `auth.json` slot 与 `settings.json` 默认选择，�
 
 ## Antigravity
 
+**Policy hold:** The existing Antigravity quota and auto-rotation paths below access the service using native OAuth credentials or automate account rotation; Google's current terms and consumer-plan FAQ prohibit or do not support these paths. Do not run them while a compliant replacement is pending; see [provider policy and status-line limits](PROVIDER_KNOWLEDGE_BASE.md#antigravity--gemini).
+
 `subswap login antigravity`（别名 `agy` / `gemini`）不驱动浏览器登录：先在官方 `agy` TUI 完成 Google 登录，再导入当前 macOS 钥匙串（service `gemini` / account `antigravity`）凭证；无参 `subswap` 与 `subswapd` 在采额度及自动换号前也会自动把钥匙串里外部新登录的账号入池，防止旧自动换号决策覆盖刚登录的账号。默认入口按独立额度池分行展示 `Gemini`（及独立 `Gemini 4 Argon`/`Carbon` 桶）与 `Claude/GPT` 的 `5h` / `7d` 余量；任一池 `5h` 超阈值或任一窗口明确耗尽时触发自动切换，切换后须重启已打开的 `agy` 会话。不支持 `run` / `shell` / `env` 隔离运行，也不支持 `subswap auth` 凭证投影（仅官方 `agy` 消费 OAuth 令牌）。详见 [PROVIDER_KNOWLEDGE_BASE.md](PROVIDER_KNOWLEDGE_BASE.md)「Antigravity / Gemini」。
 
 ## Cursor
