@@ -8,6 +8,20 @@ the named acceptance is done.
 
 ## Unreleased
 
+## v1.17.3
+
+### English
+
+- Show cached quota immediately and stream updated results as they arrive.
+- Discover locally configured runtime credentials during quota refresh and daemon reconciliation.
+
+### 简体中文
+
+- 立即显示缓存的额度，并在最新结果到达时逐项更新。
+- 刷新额度和后台服务同步时，自动发现本机已配置的运行时凭据。
+
+Full release notes: [docs/releases/v1.17.3.md](docs/releases/v1.17.3.md).
+
 ## v1.17.2
 
 ### English
