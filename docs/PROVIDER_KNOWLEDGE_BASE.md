@@ -716,6 +716,8 @@ Pi 侧标准火山 channel 账号复用同一路径（缺 AK/SK 时显示无额�
 
 独立 `Provider`（`crates/providers/antigravity/`，不接文件型共享引擎；OAuth 活在系统钥匙串，无 env 覆盖机制，不支持 `run`/`shell`/`env` 隔离，同 Cursor/Console 边界）。
 
+**Policy hold (2026-11-30):** The owner requires compliance with Google's [Additional Terms §6](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq). Third-party access using Antigravity OAuth is prohibited; third-party app wrappers and automated account rotation are unsupported on consumer plans. The existing collector below calls Google with the native OAuth token and its auto-rotation changes accounts; treat both as historical behavior, not an approved implementation. Do not run them or add a native-CLI wrapper to renew credentials. Preserve native and Subswap account data. A possible local-only replacement is the official [status-line feed](https://antigravity.google/docs/cli/statusline), which emits quota fields when `agy` runs; Google has not answered whether third-party display of this feed is permitted. Closed-client live refresh and automatic rotation are unavailable through that feed; the product decision is pending. Cross-project policy: [agent configuration guide](~/.config/agentsync/docs/AGENT_CONFIGURATION_GUIDE.md#antigravity-cli-resumption-and-subswap-boundary-2026-11-14-supersedes-2026-11-13-removal).
+
 ### 本地凭证（agy 原生）
 
 | 项 | 值 |
@@ -728,7 +730,7 @@ Pi 侧标准火山 channel 账号复用同一路径（缺 AK/SK 时显示无额�
 
 subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, access_token, expires_at(RFC3339), email, auth_method?, project_id?, managed_project_id?}`。主键 = 邮箱（缺失时 `ag-` + refresh SHA-256 前 16 hex）；label = 邮箱或 `ag-…末4`。
 
-### OAuth 刷新（复用非轮换）
+### OAuth 刷新（历史实现；政策冻结，不得调用）
 
 | 用途 | 方法 | URL |
 |---|---|---|
@@ -738,14 +740,14 @@ subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, a
 - Google refresh_token 长效复用（成功响应一般无新 refresh，无则保留旧值）；`invalid_grant` / 401 / 403 → `DeadToken`（进程内指纹守卫，不存 secret），透出 `needs re-login`；429 解析 `Retry-After` 返回 `Error::QuotaRateLimited`（不判死、不重试）。所有 token / quota HTTP 请求统一复用进程级 `reqwest::Client` 并记录 `request_metrics`（`http_start` / `http_complete`）。
 - active 只读不刷（由 agy 自己轮换），过期时当前实现仍发送旧 access token 查额度；已确认这会在登录仍可续期时反复 401，见 [expired active quota troubleshooting](troubleshooting/2026-11-30-antigravity-quota-needs-re-login.md)。parked 临近过期才刷；`activate` 预刷新 best-effort（失败只 warn，不断切换）；daemon 保活只对 parked。不实现 `Provider::request_credential`（Antigravity 服务条款禁止第三方客户端消费其 OAuth 凭证）。
 
-### 额度（主 + 兜底）
+### 额度（历史实现；政策冻结，不得调用）
 
 | 用途 | 方法 | URL |
 |---|---|---|
 | 配额总览（主） | POST | `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`（按 `auth_method` 排序，失败或缺组时回退另一官方域名 `https://cloudcode-pa.googleapis.com`；`SUBSWAP_ANTIGRAVITY_BASE` 覆盖单个 base） |
 | 模型余量（兜底/补 Gemini 池） | POST | 同上 base `/v1internal:fetchAvailableModels` |
 
-- **UA 版本门禁（关键坑）**：`retrieveUserQuotaSummary` 按客户端版本过滤返回分组——旧 `Antigravity/1.18.3` 或 `antigravity/hub/1.0.0` 会使 `daily` 与 `prod` **彻底省略 `Gemini Models` 组**、只返回 `Claude and GPT models`（导致误落 `fetchAvailableModels` 且丢失 Gemini 周窗）。必须发送现代 Hub UA：`antigravity/hub/2.24.0 (aidev_client; os_type=<platform>; arch=<arch>; cl=963137146)`，并附 `X-Goog-Api-Client` 与合法 proto3 枚举的 `Client-Metadata`（`platform: "PLATFORM_UNSPECIFIED"`，不可填非法枚举 `"MACOS"`）。
+- **UA 版本门禁（历史观察）**：`retrieveUserQuotaSummary` 按客户端版本过滤返回分组——旧 `Antigravity/1.18.3` 或 `antigravity/hub/1.0.0` 会使 `daily` 与 `prod` **彻底省略 `Gemini Models` 组**、只返回 `Claude and GPT models`（导致误落 `fetchAvailableModels` 且丢失 Gemini 周窗）。旧实现发送的 Hub UA 为：`antigravity/hub/2.24.0 (aidev_client; os_type=<platform>; arch=<arch>; cl=963137146)`，并附 `X-Goog-Api-Client` 与合法 proto3 枚举的 `Client-Metadata`（`platform: "PLATFORM_UNSPECIFIED"`，不可填非法枚举 `"MACOS"`）。
 - 请求体与域名优先级：仅在存在显式项目 ID（账号 `managed_project_id` / `project_id` / `<antigravity_home>/cache/default_project_id.txt`）时发送 `{"project": <id>}`，否则发 `{}`（不伪造占位项目名）。`auth_method == "business"` 优先 `prod` → `daily`，其余（默认 `consumer`）优先 `daily` → `prod`，不再打旧 `.sandbox` 域名与外部必返 403 的内部 `autopush` 端点；首个 base 同时拿到 `Gemini` 与 `Claude/GPT` 两组时立即返回。
 - 桶与多池分组展示：Antigravity 同一账号同时拥有 **Gemini**（Google 一方模型）、可选独立 **Gemini 4 Argon / Carbon** 池（`gemini-argon-*` / `gemini-carbon-*` 桶不混入普通 Gemini 池）与 **Claude/GPT**（第三方模型）独立额度池，每池各有 `5h`（`FiveHour`）与 `weekly`（`SevenDay`）窗口。Provider 将组名规范化写入 `Quota.note`（`"Gemini · ..."` / `"Claude/GPT · ..."`，`Gemini` 固定排前）：CLI 默认入口按池分行对齐展示（`Gemini  5h [...]  7d [...]` 与 `Claude/GPT  5h [...]  7d [...]`），消除含义不明的 `--`（`Custom`）与无池名歧义；`status --json` 对多池同窗自动导出唯一窗口键（`gemini_5h` / `gemini_7d` / `claude_5h` / `claude_7d` 等），保证 Apple 客户端 `QuotaSnapshot.id` 唯一且标签自解释。
 - 未动用滚动窗与 proto3 省略 0 值：`retrieveUserQuotaSummary` 对完全未动用（`remainingFraction == 1.0` 且无 `description`）的桶每次都会合成 `now + 5h/7d` 的假滚动 `resetTime`，解析时清空为 `reset_at = None`（CLI 渲染 `reset --`），避免误导成“再过 5h/7d 才重置”；有 `resetTime` 且非 `disabled` 的缺字段桶按耗尽（0）计；`disabled` weekly 整桶跳过（5h disabled 保留为 0）。主通道无组时回落 `fetchAvailableModels`（同时解析 `quotaInfo` → `FiveHour` 与 `weeklyQuotaInfo` → `SevenDay` 并带池名，绝不落 `Custom`）。
