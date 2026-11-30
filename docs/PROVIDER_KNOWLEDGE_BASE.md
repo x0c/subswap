@@ -736,7 +736,7 @@ subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, a
 
 - body `form-urlencoded`：`grant_type=refresh_token` + `refresh_token` + 官方 Antigravity OAuth 应用 `client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com` / `client_secret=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`（随公开客户端分发的公开值，与 agy 二进制 / opencode 插件一致，已实测与本机 keychain token 互通）。
 - Google refresh_token 长效复用（成功响应一般无新 refresh，无则保留旧值）；`invalid_grant` / 401 / 403 → `DeadToken`（进程内指纹守卫，不存 secret），透出 `needs re-login`；429 解析 `Retry-After` 返回 `Error::QuotaRateLimited`（不判死、不重试）。所有 token / quota HTTP 请求统一复用进程级 `reqwest::Client` 并记录 `request_metrics`（`http_start` / `http_complete`）。
-- active 只读不刷（由 agy 自己轮换）；parked 临近过期才刷；`activate` 预刷新 best-effort（失败只 warn，不断切换）；daemon 保活只对 parked。不实现 `Provider::request_credential`（Antigravity 服务条款禁止第三方客户端消费其 OAuth 凭证）。
+- active 只读不刷（由 agy 自己轮换），过期时当前实现仍发送旧 access token 查额度；已确认这会在登录仍可续期时反复 401，见 [expired active quota troubleshooting](troubleshooting/2026-11-30-antigravity-quota-needs-re-login.md)。parked 临近过期才刷；`activate` 预刷新 best-effort（失败只 warn，不断切换）；daemon 保活只对 parked。不实现 `Provider::request_credential`（Antigravity 服务条款禁止第三方客户端消费其 OAuth 凭证）。
 
 ### 额度（主 + 兜底）
 
