@@ -750,7 +750,7 @@ subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, a
 - 桶与多池分组展示：Antigravity 同一账号同时拥有 **Gemini**（Google 一方模型）、可选独立 **Gemini 4 Argon / Carbon** 池（`gemini-argon-*` / `gemini-carbon-*` 桶不混入普通 Gemini 池）与 **Claude/GPT**（第三方模型）独立额度池，每池各有 `5h`（`FiveHour`）与 `weekly`（`SevenDay`）窗口。Provider 将组名规范化写入 `Quota.note`（`"Gemini · ..."` / `"Claude/GPT · ..."`，`Gemini` 固定排前）：CLI 默认入口按池分行对齐展示（`Gemini  5h [...]  7d [...]` 与 `Claude/GPT  5h [...]  7d [...]`），消除含义不明的 `--`（`Custom`）与无池名歧义；`status --json` 对多池同窗自动导出唯一窗口键（`gemini_5h` / `gemini_7d` / `claude_5h` / `claude_7d` 等），保证 Apple 客户端 `QuotaSnapshot.id` 唯一且标签自解释。
 - 未动用滚动窗与 proto3 省略 0 值：`retrieveUserQuotaSummary` 对完全未动用（`remainingFraction == 1.0` 且无 `description`）的桶每次都会合成 `now + 5h/7d` 的假滚动 `resetTime`，解析时清空为 `reset_at = None`（CLI 渲染 `reset --`），避免误导成“再过 5h/7d 才重置”；有 `resetTime` 且非 `disabled` 的缺字段桶按耗尽（0）计；`disabled` weekly 整桶跳过（5h disabled 保留为 0）。主通道无组时回落 `fetchAvailableModels`（同时解析 `quotaInfo` → `FiveHour` 与 `weeklyQuotaInfo` → `SevenDay` 并带池名，绝不落 `Custom`）。
 - `retrieveUserQuota`（Gemini CLI 池）对 consumer 号常回 403 `SUBSCRIPTION_REQUIRED`，不作为额度源。
-- `401`/`403` → `needs re-login`（鉴权失败）；**不得**把 `429` 当死号（保留 `Retry-After` 走统一限流退避，不重试、不切备用域名）。
+- `401`/`403` → `needs re-login`（额度请求鉴权失败）；若 `agy` 仍已登录，见 [native renewal troubleshooting](troubleshooting/2026-11-30-antigravity-quota-needs-re-login.md)。**不得**把 `429` 当死号（保留 `Retry-After` 走统一限流退避，不重试、不切备用域名）。
 - 自动切换：叠加语义（默认）；任一池 `5h` 超默认阈值或任一窗口明确耗尽即切走；切换后须重启已开的 agy 会话（`post_swap_notice`）。
 
 ### 切换与新登录同步
