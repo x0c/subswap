@@ -24,3 +24,7 @@ fp:c16e8e7075db503b
 fp:bb154f835d47e950
 fp:368736d841fa8307
 fp:9d0458a19aa5e2a4
+# Historical CLI integration fixtures: unsigned synthetic JWTs with literal
+# "sig" signatures and test-only kimi-user / auth0|user_x subjects.
+fp:8f3692cf62bdca1c
+fp:73ff2a99f28f2bc5
