@@ -206,6 +206,9 @@ manual_only = true
 ```
 
 - API Key → `CredentialStore(field=api_key)`；registry 只存端点与模型映射。
+- 展示名（`label`）只是渠道名：`--name` 被贴成密钥时 `add_api` 改存 `display_label()`（如 DeepSeek），
+  启动时 `repair_secret_labels` 把历史遗留的密钥 label 改回渠道名；任何展示面都不打印密钥原文
+  （见 [troubleshooting/2026-11-30](troubleshooting/2026-11-30-default-entry-prints-api-key-label.md)）。
 - 激活合并写 `settings.json.env`，保留 hooks/permissions/plugins/其他 env。
 - `.subswap-api.json` 存 active API id 与切入前受管 env 恢复值；文件与快照 `0600`。
 - 切回 OAuth 时恢复受管 env 并删标记。

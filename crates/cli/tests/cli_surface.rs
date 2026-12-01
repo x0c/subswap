@@ -292,6 +292,118 @@ fn add_api_accepts_legacy_model_as_the_only_model_flag() {
 }
 
 #[test]
+fn add_api_never_stores_or_prints_a_key_as_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    write_fast_quota_timeout(&tmp);
+    // 合成密钥：仅本测试用，不匹配任何真实渠道凭据。
+    let key = "sk-dummy-key-0001";
+
+    let add_stdout = assert_success(
+        isolated_subswap(&tmp)
+            .args([
+                "add-api",
+                "claude",
+                "--preset",
+                "custom",
+                "--id",
+                "deepseek",
+                "--name",
+                key,
+                "--endpoint",
+                "https://api.deepseek.com/anthropic",
+                "--api-key",
+                key,
+                "--auth",
+                "bearer",
+                "--model",
+                "deepseek-chat",
+                "--yes",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        !add_stdout.contains(key),
+        "add-api printed the key: {add_stdout}"
+    );
+
+    // 名字被贴成密钥时，registry 只保存渠道名，绝不落密钥原文。
+    let registry = fs::read_to_string(app_config_dir(&tmp).join("registry.toml")).unwrap();
+    assert!(!registry.contains(key), "registry stored the key: {registry}");
+    assert!(registry.contains("label = \"DeepSeek\""), "{registry}");
+
+    let default_stdout = assert_success(isolated_subswap(&tmp).output().unwrap());
+    assert!(default_stdout.contains("DeepSeek"), "{default_stdout}");
+    assert!(
+        !default_stdout.contains(key),
+        "default entry printed the key: {default_stdout}"
+    );
+
+    let json_stdout = assert_success(
+        isolated_subswap(&tmp)
+            .args(["--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        !json_stdout.contains(key),
+        "default entry --json printed the key: {json_stdout}"
+    );
+
+    teardown_test_keychain(&tmp);
+}
+
+#[test]
+fn default_entry_repairs_a_key_label_already_in_registry() {
+    // 模拟历史版本落盘的脏数据（label = 密钥）：默认入口必须只显示渠道名，并把 registry 修回来。
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    write_fast_quota_timeout(&tmp);
+    let key = "sk-dummy-key-0002";
+    write(
+        &app_config_dir(&tmp).join("registry.toml"),
+        &format!(
+            r#"[[accounts]]
+provider = "claude"
+id = "deepseek"
+label = "{key}"
+active = true
+created_at = "2026-10-17T09:48:13Z"
+priority = 100
+
+[accounts.extra]
+billing = "metered"
+kind = "api"
+manual_only = true
+
+[accounts.extra.api_config]
+auth_field = "ANTHROPIC_AUTH_TOKEN"
+base_url = "https://api.deepseek.com/anthropic"
+model = "deepseek-chat"
+"#
+        ),
+    );
+    write(
+        &app_data_dir(&tmp).join("credentials.json"),
+        &serde_json::json!({ "claude:deepseek:api_key": key }).to_string(),
+    );
+
+    let stdout = assert_success(isolated_subswap(&tmp).output().unwrap());
+    assert!(stdout.contains("DeepSeek"), "{stdout}");
+    assert!(!stdout.contains(key), "default entry printed the key: {stdout}");
+
+    let registry = fs::read_to_string(app_config_dir(&tmp).join("registry.toml")).unwrap();
+    assert!(
+        !registry.contains(key),
+        "registry must stop holding the key: {registry}"
+    );
+    assert!(registry.contains("label = \"DeepSeek\""), "{registry}");
+
+    teardown_test_keychain(&tmp);
+}
+
+#[test]
 fn add_api_requires_an_explicit_client_without_a_terminal() {
     let tmp = tempfile::tempdir().unwrap();
     let output = isolated_subswap(&tmp)

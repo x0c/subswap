@@ -27,6 +27,15 @@ pub trait CredentialStore: Send + Sync {
 
     /// 删除一个键值。不存在视为成功（幂等）。
     fn delete(&self, provider: &str, account: &str, field: &str) -> Result<()>;
+
+    /// 仓库里是否保存着这段明文。
+    ///
+    /// 只用于识别「被误存成账号 label 的密钥」（见 [`crate::label::repair_secret_labels`]）。
+    /// 默认实现返回 `false`：无法枚举条目的后端（系统钥匙串）不参与精确比对，
+    /// 调用方仍有展示层脱敏兜底。
+    fn contains_value(&self, _value: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 const SERVICE: &str = "subswap";
@@ -261,6 +270,19 @@ impl CredentialStore for FileStore {
         }
         result
     }
+
+    fn contains_value(&self, value: &str) -> Result<bool> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(false);
+        }
+        let lock = self.open_lock()?;
+        FileExt::lock_shared(&lock)
+            .map_err(|e| Error::Credential(format!("lock credentials failed: {e}")))?;
+        let map = self.read_map();
+        let _ = FileExt::unlock(&lock);
+        Ok(map?.values().any(|stored| stored == value))
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +352,15 @@ mod tests {
             store.get("claude", "b@x.com", "f").unwrap(),
             Some("other-acct".to_string())
         );
+    }
+
+    #[test]
+    fn contains_value_matches_stored_secrets_only() {
+        let (_dir, store) = temp_store();
+        store.set("claude", "deepseek", "api_key", "sk-fixture").unwrap();
+        assert!(store.contains_value("sk-fixture").unwrap());
+        assert!(!store.contains_value("DeepSeek").unwrap());
+        assert!(!store.contains_value("  ").unwrap());
     }
 
     #[cfg(unix)]

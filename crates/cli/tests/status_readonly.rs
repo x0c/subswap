@@ -744,9 +744,9 @@ fn secret_labels_are_redacted_and_safe_labels_are_kept() {
     let (snapshot, raw) = run_status_json(&mut isolated_subswap(&tmp));
 
     let secret = account(&snapshot, "claude", "secret@example.com");
-    assert_eq!(secret["display_label"], json!("API · api.deepseek.com"));
+    assert_eq!(secret["display_label"], json!("DeepSeek"));
     let bare = account(&snapshot, "codex", "bare@example.com");
-    assert_eq!(bare["display_label"], json!("API account"));
+    assert_eq!(bare["display_label"], json!("bare@example.com"));
     let safe = account(&snapshot, "kimi", "safe@example.com");
     assert_eq!(safe["display_label"], json!("Work account"));
 
@@ -850,7 +850,7 @@ fn non_json_output_stays_human_readable_and_never_fetches() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Claude / Anthropic"));
     assert!(stdout.contains("manual only"));
-    assert!(stdout.contains("API · api.deepseek.com"));
+    assert!(stdout.contains("DeepSeek"));
     assert!(!stdout.contains(SYNTHETIC_SHORT_KEY));
     assert_eq!(before, tree_snapshot(&app_root(&tmp)));
 

@@ -75,6 +75,37 @@ impl Account {
         }
         BillingKind::Flat
     }
+
+    /// `extra` 里的渠道标识（Pi 池与部分 API 账号写入；缺省或无内容为 `None`）。
+    pub fn channel(&self) -> Option<&str> {
+        self.extra
+            .get("channel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// API 账号的端点：Pi 抽屉 `pi_api.base_url`，回退通用 `api_config.base_url`。
+    pub fn api_endpoint(&self) -> Option<&str> {
+        let field = |key: &str| {
+            self.extra
+                .get(key)
+                .and_then(|value| value.get("base_url"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        field("pi_api").or_else(|| field("api_config"))
+    }
+
+    /// 展示用 id：复合 id（`org-<uuid>::alice@example.com`）只取尾段。
+    pub fn display_id(&self) -> String {
+        self.id
+            .0
+            .rsplit_once("::")
+            .map(|(_, tail)| tail.to_string())
+            .unwrap_or_else(|| self.id.0.clone())
+    }
 }
 
 fn default_priority() -> i32 {
