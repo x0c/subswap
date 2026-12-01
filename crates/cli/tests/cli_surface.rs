@@ -350,6 +350,59 @@ fn add_api_never_stores_or_prints_a_key_as_label() {
         !json_stdout.contains(key),
         "default entry --json printed the key: {json_stdout}"
     );
+    let payload: serde_json::Value = serde_json::from_str(&json_stdout).unwrap();
+    let api_label = payload
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "claude" && row["id"] == "deepseek")
+        .expect("claude API account missing from --json");
+    assert_eq!(api_label["label"], "DeepSeek");
+
+    teardown_test_keychain(&tmp);
+}
+
+#[test]
+fn add_api_rejects_a_key_used_as_the_account_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    write_fast_quota_timeout(&tmp);
+    // 不给 `--id`：旧版会拿 `slugify(name)` 当 id，把密钥写进 registry / `--json` / swap 回执。
+    let key = "sk-dummy-key-0001";
+    let output = isolated_subswap(&tmp)
+        .args([
+            "add-api",
+            "claude",
+            "--preset",
+            "custom",
+            "--name",
+            key,
+            "--endpoint",
+            "https://api.deepseek.com/anthropic",
+            "--api-key",
+            key,
+            "--auth",
+            "bearer",
+            "--model",
+            "deepseek-chat",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pass a human-readable --name"),
+        "expected the id guard to fire: {stderr}"
+    );
+    assert!(!stderr.contains(key), "error text echoed the key: {stderr}");
+    assert!(
+        !app_config_dir(&tmp).join("registry.toml").exists()
+            || !fs::read_to_string(app_config_dir(&tmp).join("registry.toml"))
+                .unwrap()
+                .contains(key),
+        "registry stored the key"
+    );
 
     teardown_test_keychain(&tmp);
 }

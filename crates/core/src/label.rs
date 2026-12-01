@@ -24,7 +24,10 @@ const KNOWN_CHANNELS: [(&str, &str); 5] = [
 ];
 
 /// 密钥前缀：命中即整段按密钥处理。
-const SECRET_PREFIXES: [&str; 9] = [
+///
+/// 覆盖本产品会接触的 Key 形态：OpenAI/Anthropic（`sk-`）、GitHub、Slack、AWS
+/// （`AKIA`/`ASIA`）与火山方舟 AK（`AKLT`）。
+const SECRET_PREFIXES: [&str; 12] = [
     "sk-",
     "pk-",
     "rk-",
@@ -34,6 +37,9 @@ const SECRET_PREFIXES: [&str; 9] = [
     "xoxb-",
     "xoxp-",
     "Bearer ",
+    "AKIA",
+    "ASIA",
+    "AKLT",
 ];
 
 /// 文本是否像密钥。
@@ -41,24 +47,56 @@ const SECRET_PREFIXES: [&str; 9] = [
 /// 保守判定：宁可把过长的名字当成密钥（展示层只损失一个名字），也不打印真密钥。
 /// 已主动脱敏的形态（如 `sk-…1234`）不是密钥原文，原样保留。
 pub fn looks_like_secret(text: &str) -> bool {
-    if text.contains('…') {
+    let text = text.trim();
+    if text.contains('…') || is_uuid(text) {
         return false;
     }
     if SECRET_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
         return true;
     }
-    // 长、无空格、无 @，且只由 token 常见字符组成：按密钥处理。
+    // 长、无空格、无 @，且只由 token 常见字符组成（含 base64 的 `+`/`/`/`=`）：按密钥处理。
     text.len() >= 32
         && !text.contains(char::is_whitespace)
         && !text.contains('@')
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
+}
+
+/// 规范 UUID（`8-4-4-4-12` 十六进制）：Codex 等账号常见的 id 形态，不是密钥。
+fn is_uuid(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(part, len)| part.len() == len && part.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// label 本身或其中任一 token 像密钥。
+///
+/// 也识别粘贴形态：`KEY=value` 取赋值右侧，`Authorization: Bearer <token>` 取 Bearer 之后的长 token。
 pub fn label_looks_like_secret(label: &str) -> bool {
-    looks_like_secret(label) || label.split_whitespace().any(looks_like_secret)
+    let label = label.trim();
+    if label.is_empty() {
+        return false;
+    }
+    if looks_like_secret(label) {
+        return true;
+    }
+    if label.split_whitespace().any(|token| {
+        looks_like_secret(token)
+            || token
+                .rsplit_once('=')
+                .is_some_and(|(_, value)| looks_like_secret(value))
+    }) {
+        return true;
+    }
+    label.rsplit_once("Bearer ").is_some_and(|(_, rest)| {
+        rest.split_whitespace()
+            .next()
+            .is_some_and(|token| token.len() >= 20)
+    })
 }
 
 /// 带密钥前缀且长度足够：基本不可能是人起的名字（用于落盘修复，比展示判定更严格）。
@@ -108,12 +146,30 @@ impl Account {
         if let Some(name) = self.api_endpoint().and_then(channel_name_for_url) {
             return name;
         }
+        // id 也可能是密钥（旧版 `add-api --name <key>` 会把 slug 化后的 key 当 id），
+        // 同样不能原样返回。
         let id = self.display_id();
-        if !id.trim().is_empty() {
+        if !id.trim().is_empty() && !looks_like_secret(&id) {
             return id;
         }
-        // 异常数据（label 与 id 都为空）：绝不回退到疑似密钥的 label。
+        // 异常数据（label 与 id 都为空或都像密钥）：绝不回退到疑似密钥的原文。
         "API account".to_string()
+    }
+
+    /// 同一 Provider 内唯一的展示名：与 `others` 撞名时退回 id（id 在 Provider 内唯一）。
+    pub fn unique_display_label(&self, others: &[Account]) -> String {
+        let label = self.display_label();
+        let taken = others.iter().any(|other| {
+            other.provider == self.provider && other.id != self.id && other.display_label() == label
+        });
+        if !taken {
+            return label;
+        }
+        let id = self.display_id();
+        if !id.trim().is_empty() && !looks_like_secret(&id) {
+            return id;
+        }
+        label
     }
 }
 
@@ -132,28 +188,43 @@ pub fn repair_secret_labels(
     {
         return Ok(0);
     }
+    // 先给每个待改账号定目标名，再按原顺序解决撞名：同一 Provider 内先到者保留渠道名，
+    // 后来者退回 id（id 在 Provider 内唯一），避免两个同渠道账号都叫 `DeepSeek` 让
+    // `swap <label>` 变歧义。
     let mut used: HashSet<(String, String)> = accounts
         .iter()
         .filter(|account| !label_looks_like_secret(&account.label))
-        .map(|account| (account.provider.clone(), account.label.trim().to_string()))
+        .map(|account| (account.provider.clone(), account.display_label()))
         .collect();
+    let mut planned: Vec<(usize, String)> = Vec::new();
     let mut changed = 0usize;
-    for account in &mut accounts {
-        let label = account.label.trim();
-        if !label_looks_like_secret(label) {
+    for index in 0..accounts.len() {
+        let label = accounts[index].label.trim().to_string();
+        if !label_looks_like_secret(&label) {
             continue;
         }
-        if !has_secret_prefix(label) && !store.contains_value(label)? {
+        if !has_secret_prefix(&label) && !store.contains_value(&label)? {
             continue;
         }
-        // 同一 Provider 内展示名撞车时退回 id（id 在 Provider 内唯一），避免 `swap <label>` 变歧义。
-        let mut next = account.display_label();
-        if !used.insert((account.provider.clone(), next.clone())) {
-            next = account.display_id();
-            used.insert((account.provider.clone(), next.clone()));
+        let mut next = accounts[index].display_label();
+        if !used.insert((accounts[index].provider.clone(), next.clone())) {
+            let id = accounts[index].display_id();
+            next = if !id.trim().is_empty() && !looks_like_secret(&id) {
+                id
+            } else {
+                "API account".into()
+            };
+            used.insert((accounts[index].provider.clone(), next.clone()));
         }
-        account.label = next;
+        // 已经是安全形态就不写盘：保证幂等，别让启动路径每次全量重写 registry。
+        if next == label {
+            continue;
+        }
+        planned.push((index, next));
         changed += 1;
+    }
+    for (index, next) in planned {
+        accounts[index].label = next;
     }
     if changed > 0 {
         registry.save(&accounts)?;
@@ -195,6 +266,65 @@ mod tests {
         assert!(!looks_like_secret("alice@example.com"));
         assert!(!looks_like_secret("Work account"));
         assert!(!looks_like_secret("DeepSeek"));
+    }
+
+    #[test]
+    fn detects_pasted_key_shapes_and_spares_uuid_ids() {
+        // `KEY=value` 粘贴形态：前缀被 `=` 挡住时仍要命中赋值右侧。
+        // 合成串：故意短且低熵，只为验证 `KEY=value` / `Bearer` 形态的识别。
+        assert!(label_looks_like_secret("ANTHROPIC_API_KEY=sk-dummy"));
+        assert!(label_looks_like_secret(
+            "Authorization: Bearer testbearertoken0000000"
+        ));
+        // base64 的 `/`、`=` 与 AWS / 火山 AK 前缀。
+        assert!(looks_like_secret("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(looks_like_secret("AKIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_secret("AKLTZWI5YWJiYjY3NTNk"));
+        // Codex 的 UUID 账号 id 不是密钥。
+        assert!(!looks_like_secret("c1311d9b-47d1-4b8b-95e9-3401f967abd6"));
+    }
+
+    #[test]
+    fn display_label_never_returns_a_secret_id() {
+        let account = account("sk-dummy-key-0001", "", serde_json::json!({}));
+        assert_eq!(account.display_label(), "API account");
+    }
+
+    #[test]
+    fn repair_dedupes_within_provider_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AccountRegistry::new(dir.path().join("registry.toml"));
+        let store = FileStore::new(dir.path().join("credentials.json"));
+        // 两个账号同一个渠道：第二个撞名后必须退回自己的 id，否则 `swap <label>` 变歧义。
+        for (id, key) in [("a-gw", "sk-dummy-key-0001"), ("b-gw", "sk-dummy-key-0002")] {
+            store.set("claude", id, "api_key", key).unwrap();
+            registry.upsert(account(id, key, deepseek_api())).unwrap();
+        }
+
+        assert_eq!(repair_secret_labels(&registry, &store).unwrap(), 2);
+        let labels: Vec<String> = registry
+            .load()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(labels, vec!["DeepSeek".to_string(), "b-gw".to_string()]);
+        // 第二次既不改写也不再写盘（返回 0 即无变化）。
+        assert_eq!(repair_secret_labels(&registry, &store).unwrap(), 0);
+    }
+
+    #[test]
+    fn repair_rewrites_prefixed_labels_without_a_store_match() {
+        // 带密钥前缀且够长的 label 基本不可能是人起的名字：即使凭证仓库没有对应值也改写。
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AccountRegistry::new(dir.path().join("registry.toml"));
+        let store = FileStore::new(dir.path().join("credentials.json"));
+        registry
+            .upsert(account("gw", "sk-corp-proxy-eu-2026", deepseek_api()))
+            .unwrap();
+
+        assert_eq!(repair_secret_labels(&registry, &store).unwrap(), 1);
+        assert_eq!(registry.load().unwrap()[0].label, "DeepSeek");
     }
 
     #[test]

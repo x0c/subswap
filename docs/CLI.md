@@ -23,7 +23,7 @@
 
 ### 账号展示名与密钥
 
-账号 `label` 只是展示名：默认入口、`subswap --json` 的 `label`、`status --json` 的 `display_label`、自动切换提示与日志一律经 `Account::display_label()` 解析，疑似密钥的 label 永不打印原文，改用渠道名（`extra.channel` → 端点推出的渠道，如 `api.deepseek.com` → `DeepSeek` → 端点 host → 账号 id）。`add-api` 把用户贴进 `--name` 的密钥写成渠道名；启动时 `repair_secret_labels` 把已落盘、且确实等于 CredentialStore 里某个值的 label 改回渠道名（幂等，用户自取的长名字不动）。密钥只存 CredentialStore，`registry.toml` 不得出现。详见 [troubleshooting/2026-11-30](troubleshooting/2026-11-30-default-entry-prints-api-key-label.md)。
+账号 `label` 只是展示名：默认入口、`subswap --json` 的 `label`、`status --json` 的 `display_label`、自动切换提示与日志一律经 `Account::display_label()` 解析，疑似密钥的 label 永不打印原文，改用渠道名（`extra.channel` → 端点推出的渠道，如 `api.deepseek.com` → `DeepSeek` → 端点 host → 账号 id）。`add-api` 把用户贴进 `--name` 的密钥写成渠道名（同机同 Provider 撞名时退回 id），密钥形态的 `--id` 直接拒绝；启动时 `repair_secret_labels` 把已落盘、且等于 CredentialStore 里某个值或带密钥前缀（≥20 字符）的 label 改回渠道名（幂等，只在真改写时写盘）。密钥只存 CredentialStore，`registry.toml` 不得出现。展示名不是账号引用：`swap`/`rm` 按存储的 label 或 id 解析，引用用 `N` / `provider/id` 最稳。详见 [troubleshooting/2026-11-30](troubleshooting/2026-11-30-default-entry-prints-api-key-label.md)。
 
 ### 只读状态快照（`status`）
 
