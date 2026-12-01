@@ -719,7 +719,7 @@ Pi 侧标准火山 channel 账号复用同一路径（缺 AK/SK 时显示无额�
 
 独立 `Provider`（`crates/providers/antigravity/`，不接文件型共享引擎；OAuth 活在系统钥匙串，无 env 覆盖机制，不支持 `run`/`shell`/`env` 隔离，同 Cursor/Console 边界）。
 
-**Policy hold (2026-11-30):** The owner requires compliance with Google's [Additional Terms §6](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq). Third-party access using Antigravity OAuth is prohibited; third-party app wrappers and automated account rotation are unsupported on consumer plans. The existing collector below calls Google with the native OAuth token and its auto-rotation changes accounts; treat both as historical behavior, not an approved implementation. Do not run them or add a native-CLI wrapper to renew credentials. Preserve native and Subswap account data. A possible local-only replacement is the official [status-line feed](https://antigravity.google/docs/cli/statusline), which emits quota fields while `agy` runs; Google has not answered whether third-party display of this feed is permitted. Status-line events do not establish when quota was last refreshed. The existing Subswap Apple relay publishes the shared status snapshot, so local-only handling requires an explicit export boundary. Closed-client live refresh and automatic rotation are unavailable through this feed; the product decision is pending. Cross-project policy: [agent configuration guide](~/.config/agentsync/docs/AGENT_CONFIGURATION_GUIDE.md#antigravity-cli-resumption-and-subswap-boundary-2026-11-14-supersedes-2026-11-13-removal).
+**Owner correction (2026-11-30):** Restore and fix the existing Antigravity quota and account-management behavior without treating the earlier policy hold as a blocker. Do not stop or isolate the collector; preserve native and Subswap credentials, data and working functionality. Active credential renewal must still use the native client's verified coordination under the refresh-token safety rules. See the [agent configuration guide](~/.config/agentsync/docs/AGENT_CONFIGURATION_GUIDE.md#antigravity-cli-resumption-and-subswap-boundary-2026-11-14-supersedes-2026-11-13-removal).
 
 ### 本地凭证（agy 原生）
 
@@ -733,7 +733,7 @@ Pi 侧标准火山 channel 账号复用同一路径（缺 AK/SK 时显示无额�
 
 subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, access_token, expires_at(RFC3339), email, auth_method?, project_id?, managed_project_id?}`。主键 = 邮箱（缺失时 `ag-` + refresh SHA-256 前 16 hex）；label = 邮箱或 `ag-…末4`。
 
-### OAuth 刷新（历史实现；政策冻结，不得调用）
+### OAuth 刷新
 
 | 用途 | 方法 | URL |
 |---|---|---|
@@ -741,9 +741,9 @@ subswap 侧 blob（`CredentialStore` 字段 `oauth_json`）：`{refresh_token, a
 
 - body `form-urlencoded`：`grant_type=refresh_token` + `refresh_token` + 官方 Antigravity OAuth 应用 `client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com` / `client_secret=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`（随公开客户端分发的公开值，与 agy 二进制 / opencode 插件一致，已实测与本机 keychain token 互通）。
 - Google refresh_token 长效复用（成功响应一般无新 refresh，无则保留旧值）；`invalid_grant` / 401 / 403 → `DeadToken`（进程内指纹守卫，不存 secret），透出 `needs re-login`；429 解析 `Retry-After` 返回 `Error::QuotaRateLimited`（不判死、不重试）。所有 token / quota HTTP 请求统一复用进程级 `reqwest::Client` 并记录 `request_metrics`（`http_start` / `http_complete`）。
-- active 只读不刷（由 agy 自己轮换），过期时当前实现仍发送旧 access token 查额度；已确认这会在登录仍可续期时反复 401，见 [expired active quota troubleshooting](troubleshooting/2026-11-30-antigravity-quota-needs-re-login.md)。parked 临近过期才刷；`activate` 预刷新 best-effort（失败只 warn，不断切换）；daemon 保活只对 parked。不实现 `Provider::request_credential`（Antigravity 服务条款禁止第三方客户端消费其 OAuth 凭证）。
+- Active 只读不刷（由 agy 自己轮换）。已过期（到期时间早于当前时刻）的 access token 在本地拦截，不发额度请求；原生凭证变化后默认入口与 daemon 可立即重新采集，且只记录该次本地检查所用凭证的哈希。未知到期时间保留原查询行为。实际已发出的 401 仍遵守请求间隔，429 / `Retry-After` 绝不绕过。未找到安全的 agy 跨进程续期协调方式，关闭 agy 后的自动续期仍未解决；见 [expired active quota troubleshooting](troubleshooting/2026-11-30-antigravity-quota-needs-re-login.md)。Parked 临近过期才刷；`activate` 预刷新 best-effort（失败只 warn，不断切换）；daemon 保活只对 parked。不实现 `Provider::request_credential`。
 
-### 额度（历史实现；政策冻结，不得调用）
+### 额度
 
 | 用途 | 方法 | URL |
 |---|---|---|

@@ -105,6 +105,25 @@ pub fn fingerprint(refresh: &str) -> String {
     format!("ag-{hex}")
 }
 
+/// 额度查询凭证指纹（仅哈希摘要）：令牌或过期时间变化都会改变指纹。
+pub fn credential_fingerprint(blob: &OauthBlob) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(blob.refresh_token.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(blob.access_token.as_bytes());
+    hasher.update([0u8]);
+    if let Some(expiry) = blob.expires_at {
+        hasher.update(expiry.timestamp().to_be_bytes());
+        hasher.update(expiry.timestamp_subsec_nanos().to_be_bytes());
+    }
+    let digest = hasher.finalize();
+    digest.iter().take(8).fold(String::new(), |mut o, b| {
+        use std::fmt::Write;
+        let _ = write!(o, "{b:02x}");
+        o
+    })
+}
+
 /// 由原生 keychain JSON（go-keyring-base64 解码后）构造 blob。
 /// 输入形如 `{"token":{"access_token":..,"refresh_token":..,"expiry":..},"auth_method":..,"id_token_email":..}`。
 pub fn from_native_keychain_json(v: &serde_json::Value) -> Option<OauthBlob> {
@@ -182,6 +201,31 @@ mod tests {
         assert_eq!(fingerprint("x"), fingerprint("x"));
         assert_ne!(fingerprint("x"), fingerprint("y"));
         assert!(fingerprint("x").starts_with("ag-"));
+    }
+
+    #[test]
+    fn quota_fingerprint_tracks_token_and_expiry_changes() {
+        let mut blob = OauthBlob {
+            refresh_token: "synthetic-refresh".into(),
+            access_token: "synthetic-access".into(),
+            expires_at: Some(Utc::now()),
+            email: Some("fixture@example.test".into()),
+            auth_method: None,
+            project_id: None,
+            managed_project_id: None,
+            native_extra: Default::default(),
+        };
+        let first = credential_fingerprint(&blob);
+        blob.email = Some("renamed@example.test".into());
+        assert_eq!(credential_fingerprint(&blob), first);
+        blob.expires_at = blob.expires_at.map(|t| t + chrono::Duration::seconds(1));
+        let next = credential_fingerprint(&blob);
+        assert_ne!(next, first);
+        blob.access_token.push('2');
+        let next_access = credential_fingerprint(&blob);
+        assert_ne!(next_access, next);
+        blob.refresh_token.push('2');
+        assert_ne!(credential_fingerprint(&blob), next_access);
     }
 
     #[test]

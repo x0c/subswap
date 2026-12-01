@@ -284,7 +284,16 @@ async fn main() -> Result<()> {
     if cli.cmd.is_none() && cli.target.is_none() {
         return cmd::default::run(cli.json).await;
     }
-    let ctx = tokio::task::spawn_blocking(AppContext::build).await??;
+    // 凭证投影是只读入口，不能顺带改写旧账号名称。
+    let skip_label_repair = matches!(&cli.cmd, Some(Cmd::Auth { .. }));
+    let ctx = tokio::task::spawn_blocking(move || {
+        if skip_label_repair {
+            AppContext::build_without_label_repair()
+        } else {
+            AppContext::build()
+        }
+    })
+    .await??;
 
     match cli.cmd {
         None => match cli.target.as_deref() {

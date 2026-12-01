@@ -626,12 +626,30 @@ async fn fill_quotas_progressively(
             {
                 continue;
             }
-            // 失败退避由协调器持久化；这里只沿用已有结果，不重复记录失败或重打端点。
-            if cache
-                .in_failure_backoff(&provider, &awq.account.id.0, min_refresh, backoff_cap)
-                .is_some()
+            // 原生客户端续期后，旧凭证的鉴权退避不能挡住协调器看到新凭证。
+            // 其他失败仍在此短路；协调器继续负责实际请求间隔与跨进程锁。
+            if let Some(failure) =
+                cache.in_failure_backoff(&provider, &awq.account.id.0, min_refresh, backoff_cap)
             {
-                continue;
+                if !failure.preflight_failure || failure.failed_credential.is_none() {
+                    continue;
+                }
+                let fingerprint = registry
+                    .get(&provider)?
+                    .quota_credential_fingerprint(&awq.account.id)
+                    .await;
+                if cache
+                    .in_failure_backoff_for_credential(
+                        &provider,
+                        &awq.account.id.0,
+                        min_refresh,
+                        backoff_cap,
+                        fingerprint.as_deref(),
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
             }
             jobs.push((provider.clone(), awq.account.id.clone()));
         }

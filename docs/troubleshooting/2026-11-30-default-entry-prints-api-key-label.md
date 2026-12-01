@@ -32,11 +32,11 @@ Two separate gaps:
     secret-looking id is not returned either. Secret detection covers `sk-`/`oc_sk_`/GitHub/Slack/AWS
     and Volcengine AK prefixes, long base64 (`+ / =`), `KEY=value` pastes and
     `Authorization: Bearer <token>`; canonical UUID ids and already-masked labels (`sk-…1234`) stay.
-  - `repair_secret_labels()` — at `AppContext::build`, rewrites a stored label that either equals a
+  - `repair_secret_labels()` — on ordinary context initialization, rewrites a stored label that either equals a
     value in the `CredentialStore` (exact match) or carries a key prefix with ≥ 20 chars, so
-    `registry.toml` stops holding the secret. Two accounts on one channel keep unique names: the
-    first gets the channel name, later ones fall back to their id. Idempotent — a run that changes
-    nothing does not write.
+    `registry.toml` stops holding the secret. Read-only `auth` skips this repair. Two accounts on one
+    channel keep unique names: the first gets the channel name, later ones fall back to their id.
+    Idempotent — a run that changes nothing does not write.
 - Every display surface now uses `display_label()`: default entry rendering, `subswap --json`,
   the auto-swap notice, `status --json`, and the name written into `~/.codex/config.toml`.
 - `ClaudeProvider::add_api` / `codex::add_api` store the sanitized, provider-unique label, so a key

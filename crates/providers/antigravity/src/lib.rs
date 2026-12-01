@@ -195,13 +195,15 @@ impl AntigravityProvider {
     }
 
     /// 取账号 blob：active 优先读 live（安全回灌修复 store），parked 读 store。
-    fn blob_for_account(&self, account: &Account) -> Result<OauthBlob> {
+    fn blob_for_account(&self, account: &Account, capture_live: bool) -> Result<OauthBlob> {
         if account.active {
             if let Some(live) = self.read_live_blob()? {
                 if live.primary_id().as_deref() == Some(account.id.0.as_str())
                     || live.email.as_deref() == Some(account.id.0.as_str())
                 {
-                    let _ = self.capture_blob_into_owner(&account.id, &live);
+                    if capture_live {
+                        let _ = self.capture_blob_into_owner(&account.id, &live);
+                    }
                     if !live.access_token.trim().is_empty() {
                         return Ok(live);
                     }
@@ -460,7 +462,7 @@ impl Provider for AntigravityProvider {
                         provider: PROVIDER_ID.into(),
                         id: id_read.to_string(),
                     })?;
-                provider_read.blob_for_account(&account)
+                provider_read.blob_for_account(&account, true)
             })
             .await
             .map_err(|e| Error::Provider(format!("read Antigravity target failed: {e}")))??;
@@ -557,7 +559,7 @@ impl Provider for AntigravityProvider {
                     provider: PROVIDER_ID.into(),
                     id: account.to_string(),
                 })?;
-            let b = provider.blob_for_account(&acc)?;
+            let b = provider.blob_for_account(&acc, true)?;
             let dp = paths::default_project_id(&provider.home);
             Ok::<_, Error>((acc, b, dp))
         })
@@ -569,6 +571,16 @@ impl Provider for AntigravityProvider {
                 "antigravity {} has no access token; needs re-login",
                 id
             )));
+        }
+        // active 的 access 已过期时不发送请求；只记录本次实际检查的凭证指纹。
+        // agy 续期后可立即重查，同时不绕过已经发出的请求或服务端限流。
+        if acc_obj.active && blob.expires_at.is_some() && blob.access_expired(0) {
+            return Err(Error::QuotaCredentialExpired {
+                message: format!(
+                    "antigravity {id} access token unauthorized: credential expired; open native client (agy) to refresh"
+                ),
+                fingerprint: crate::auth::credential_fingerprint(&blob),
+            });
         }
         // parked 过期先刷一次（active 只读不刷；401 时 active 也不自愈，交 agy）。
         let mut access = blob.access_token.clone();
@@ -615,6 +627,19 @@ impl Provider for AntigravityProvider {
             &acc_obj,
         )
         .await
+    }
+
+    async fn quota_credential_fingerprint(&self, id: &AccountId) -> Option<String> {
+        let provider = self.clone();
+        let account = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let acc = provider.registry.find(PROVIDER_ID, &account).ok()??;
+            let blob = provider.blob_for_account(&acc, false).ok()?;
+            Some(crate::auth::credential_fingerprint(&blob))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn credential_store_fields(&self) -> &'static [&'static str] {
@@ -690,6 +715,84 @@ mod macos_reconcile_tests {
     use super::*;
 
     static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn fingerprint_reads_live_without_rewriting_stored_credentials() {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let kc_path = tmp.path().join("test.keychain-db");
+        let create = std::process::Command::new("/usr/bin/security")
+            .args(["create-keychain", "-p", ""])
+            .arg(&kc_path)
+            .status()
+            .unwrap();
+        assert!(create.success());
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::env::remove_var("SUBSWAP_ANTIGRAVITY_KEYCHAIN_PATH");
+                let _ = std::process::Command::new("/usr/bin/security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let _cleanup = Cleanup(kc_path.clone());
+        let unlock = std::process::Command::new("/usr/bin/security")
+            .args(["unlock-keychain", "-p", ""])
+            .arg(&kc_path)
+            .status()
+            .unwrap();
+        assert!(unlock.success());
+        let settings = std::process::Command::new("/usr/bin/security")
+            .args(["set-keychain-settings", "-u", "-t", "3600"])
+            .arg(&kc_path)
+            .status()
+            .unwrap();
+        assert!(settings.success());
+        std::env::set_var("SUBSWAP_ANTIGRAVITY_KEYCHAIN_PATH", &kc_path);
+
+        let store = Arc::new(subswap_core::FileStore::new(
+            tmp.path().join("credentials.json"),
+        ));
+        let registry = Arc::new(AccountRegistry::new(tmp.path().join("registry.toml")));
+        let provider = AntigravityProvider {
+            store: store.clone(),
+            registry,
+            home: tmp.path().join("agy"),
+            dead_refresh: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let old = OauthBlob {
+            refresh_token: "synthetic-refresh".into(),
+            access_token: "synthetic-old".into(),
+            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            email: Some("fixture@example.test".into()),
+            auth_method: Some("consumer".into()),
+            project_id: None,
+            managed_project_id: None,
+            native_extra: Default::default(),
+        };
+        let account = provider.store_account(old.clone(), Some(true)).unwrap();
+        let stored = store.get(PROVIDER_ID, &account.id.0, STORE_FIELD).unwrap();
+        let mut live = old;
+        live.access_token = "synthetic-new".into();
+        live.expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+        keychain::set_password(&keychain::compose_keychain_value(&live)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let actual = runtime
+            .block_on(provider.quota_credential_fingerprint(&account.id))
+            .unwrap();
+        let reread = provider.read_live_blob().unwrap().unwrap();
+        assert_eq!(actual, crate::auth::credential_fingerprint(&reread));
+        assert_eq!(
+            store.get(PROVIDER_ID, &account.id.0, STORE_FIELD).unwrap(),
+            stored
+        );
+    }
 
     #[test]
     fn reconcile_imports_untracked_live_login_in_isolated_keychain() {

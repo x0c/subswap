@@ -31,6 +31,13 @@ pub enum Error {
     #[error("quota fetch: {0}")]
     QuotaFetch(String),
 
+    /// 本地校验确认凭证已过期且尚未发送请求；指纹只用于识别后续的新凭证。
+    #[error("quota fetch: {message}")]
+    QuotaCredentialExpired {
+        message: String,
+        fingerprint: String,
+    },
+
     #[error("quota fetch: 429 rate limited: {message}")]
     QuotaRateLimited {
         message: String,

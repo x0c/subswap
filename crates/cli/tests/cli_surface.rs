@@ -81,10 +81,25 @@ fn test_keychain_path(tmp: &tempfile::TempDir) -> std::path::PathBuf {
 fn setup_test_keychain(tmp: &tempfile::TempDir) {
     if cfg!(target_os = "macos") {
         let path = test_keychain_path(tmp);
-        let _ = Command::new("/usr/bin/security")
+        let create = Command::new("/usr/bin/security")
             .args(["create-keychain", "-p", ""])
             .arg(&path)
-            .status();
+            .status()
+            .unwrap();
+        assert!(create.success(), "create isolated test keychain");
+        let unlock = Command::new("/usr/bin/security")
+            .args(["unlock-keychain", "-p", ""])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(unlock.success(), "unlock isolated test keychain");
+        // 防止休眠期间临时 keychain 自动加锁，测试绝不能触碰用户的登录 keychain。
+        let settings = Command::new("/usr/bin/security")
+            .args(["set-keychain-settings", "-u", "-t", "3600"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(settings.success(), "configure isolated test keychain");
     }
 }
 
@@ -330,7 +345,10 @@ fn add_api_never_stores_or_prints_a_key_as_label() {
 
     // 名字被贴成密钥时，registry 只保存渠道名，绝不落密钥原文。
     let registry = fs::read_to_string(app_config_dir(&tmp).join("registry.toml")).unwrap();
-    assert!(!registry.contains(key), "registry stored the key: {registry}");
+    assert!(
+        !registry.contains(key),
+        "registry stored the key: {registry}"
+    );
     assert!(registry.contains("label = \"DeepSeek\""), "{registry}");
 
     let default_stdout = assert_success(isolated_subswap(&tmp).output().unwrap());
@@ -340,12 +358,7 @@ fn add_api_never_stores_or_prints_a_key_as_label() {
         "default entry printed the key: {default_stdout}"
     );
 
-    let json_stdout = assert_success(
-        isolated_subswap(&tmp)
-            .args(["--json"])
-            .output()
-            .unwrap(),
-    );
+    let json_stdout = assert_success(isolated_subswap(&tmp).args(["--json"]).output().unwrap());
     assert!(
         !json_stdout.contains(key),
         "default entry --json printed the key: {json_stdout}"
@@ -444,7 +457,10 @@ model = "deepseek-chat"
 
     let stdout = assert_success(isolated_subswap(&tmp).output().unwrap());
     assert!(stdout.contains("DeepSeek"), "{stdout}");
-    assert!(!stdout.contains(key), "default entry printed the key: {stdout}");
+    assert!(
+        !stdout.contains(key),
+        "default entry printed the key: {stdout}"
+    );
 
     let registry = fs::read_to_string(app_config_dir(&tmp).join("registry.toml")).unwrap();
     assert!(
@@ -2533,4 +2549,206 @@ fn bearer_key(request: &str) -> Option<String> {
             .or_else(|| value.strip_prefix("bearer "))
             .map(|s| s.trim().to_string())
     })
+}
+
+#[cfg(target_os = "macos")]
+fn write_test_antigravity_credentials(tmp: &tempfile::TempDir, access: &str, expiry: &str) {
+    let payload = serde_json::json!({
+        "token": {
+            "access_token": access,
+            "refresh_token": "synthetic-refresh",
+            "expiry": expiry,
+        },
+        "auth_method": "consumer",
+        "id_token_email": "fixture@example.test",
+    });
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
+    let value = format!("go-keyring-base64:{encoded}");
+    let status = Command::new("/usr/bin/security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity",
+            "-w",
+            &value,
+        ])
+        .arg(test_keychain_path(tmp))
+        .status()
+        .unwrap();
+    assert!(status.success(), "write isolated Antigravity credentials");
+    let raw = assert_success(
+        Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity",
+                "-w",
+            ])
+            .arg(test_keychain_path(tmp))
+            .output()
+            .unwrap(),
+    );
+    let encoded = raw.trim().strip_prefix("go-keyring-base64:").unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(actual["token"]["access_token"], access);
+    assert_eq!(actual["token"]["expiry"], expiry);
+}
+
+#[cfg(target_os = "macos")]
+const ANTIGRAVITY_SUMMARY: &str = r#"{
+    "groups": [
+        {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.7},
+            {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8}
+        ]},
+        {"displayName":"Claude and GPT models","buckets":[
+            {"bucketId":"3p-5h","window":"5h","remainingFraction":0.6},
+            {"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.9}
+        ]}
+    ]
+}"#;
+
+#[cfg(target_os = "macos")]
+struct AntigravityTestKeychain<'a>(&'a tempfile::TempDir);
+
+#[cfg(target_os = "macos")]
+impl Drop for AntigravityTestKeychain<'_> {
+    fn drop(&mut self) {
+        teardown_test_keychain(self.0);
+    }
+}
+
+/// 真实 CLI 路径：原生登录续期后立即用新凭证恢复，不沿用旧凭证的失败状态。
+#[cfg(target_os = "macos")]
+#[test]
+fn antigravity_default_recovers_after_native_credential_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    let _cleanup = AntigravityTestKeychain(&tmp);
+    fs::create_dir_all(tmp.path().join("antigravity")).unwrap();
+    let server = KeyedUsageServer::start(HashMap::from([
+        ("expired-fixture".into(), (200, ANTIGRAVITY_SUMMARY.into())),
+        ("renewed-fixture".into(), (200, ANTIGRAVITY_SUMMARY.into())),
+    ]));
+    write_test_antigravity_credentials(&tmp, "expired-fixture", "2001-01-01T00:00:00Z");
+
+    let invoke = || {
+        isolated_subswap(&tmp)
+            .env("SUBSWAP_ANTIGRAVITY_BASE", server.base_url())
+            .env("SUBSWAP_ANTIGRAVITY_TOKEN_URL", OFFLINE_COMMANDCODE_BASE)
+            .output()
+            .unwrap()
+    };
+    let first = assert_success(invoke());
+    assert!(
+        first.contains("credentials expired; open native client"),
+        "expired credential must be rejected before querying the accepting mock: {first}"
+    );
+
+    write_test_antigravity_credentials(&tmp, "renewed-fixture", "2100-01-01T00:00:00Z");
+    let recovered = assert_success(invoke());
+    assert!(recovered.contains("Gemini"), "missing Gemini: {recovered}");
+    assert!(
+        recovered.contains("Claude/GPT"),
+        "missing Claude/GPT: {recovered}"
+    );
+
+    let snapshot = assert_success(
+        isolated_subswap(&tmp)
+            .args(["status", "--json", "--no-metrics"])
+            .output()
+            .unwrap(),
+    );
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let account = snapshot["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["provider"] == "antigravity")
+        .expect("Antigravity account in Corral-compatible snapshot");
+    assert_eq!(account["fetch_state"], "ready");
+    assert_eq!(account["quotas"].as_array().unwrap().len(), 4);
+}
+
+/// 凭证变化不能绕过真实 429 退避。
+#[cfg(target_os = "macos")]
+#[test]
+fn antigravity_default_keeps_rate_limit_after_native_credential_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    let _cleanup = AntigravityTestKeychain(&tmp);
+    fs::create_dir_all(tmp.path().join("antigravity")).unwrap();
+    write(
+        &app_config_dir(&tmp).join("config.toml"),
+        "[quota]\nmin_refresh_interval_ms = 900000\nfailure_backoff_max_ms = 900000\n",
+    );
+    let server = KeyedUsageServer::start(HashMap::from([
+        ("throttled-fixture".into(), (429, "{}".into())),
+        ("renewed-fixture".into(), (200, ANTIGRAVITY_SUMMARY.into())),
+    ]));
+    write_test_antigravity_credentials(&tmp, "throttled-fixture", "2100-01-01T00:00:00Z");
+    let invoke = || {
+        isolated_subswap(&tmp)
+            .env("SUBSWAP_ANTIGRAVITY_BASE", server.base_url())
+            .env("SUBSWAP_ANTIGRAVITY_TOKEN_URL", OFFLINE_COMMANDCODE_BASE)
+            .output()
+            .unwrap()
+    };
+    let first = assert_success(invoke());
+    assert!(first.contains("rate limit"), "expected rate limit: {first}");
+    write_test_antigravity_credentials(&tmp, "renewed-fixture", "2100-01-01T00:00:00Z");
+    let second = assert_success(invoke());
+    assert!(
+        second.contains("rate limit"),
+        "429 backoff was lost: {second}"
+    );
+    assert!(
+        !second.contains("Gemini"),
+        "429 triggered a new query: {second}"
+    );
+}
+
+/// 实际 401 请求之后，即使凭证变更也不能绕过同账号的请求间隔。
+#[cfg(target_os = "macos")]
+#[test]
+fn antigravity_default_keeps_request_floor_after_401_and_credential_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_test_keychain(&tmp);
+    let _cleanup = AntigravityTestKeychain(&tmp);
+    fs::create_dir_all(tmp.path().join("antigravity")).unwrap();
+    write(
+        &app_config_dir(&tmp).join("config.toml"),
+        "[quota]\nmin_refresh_interval_ms = 900000\nfailure_backoff_max_ms = 900000\n",
+    );
+    let server = KeyedUsageServer::start(HashMap::from([
+        ("rejected-fixture".into(), (401, "{}".into())),
+        ("renewed-fixture".into(), (200, ANTIGRAVITY_SUMMARY.into())),
+    ]));
+    write_test_antigravity_credentials(&tmp, "rejected-fixture", "2100-01-01T00:00:00Z");
+    let invoke = || {
+        isolated_subswap(&tmp)
+            .env("SUBSWAP_ANTIGRAVITY_BASE", server.base_url())
+            .env("SUBSWAP_ANTIGRAVITY_TOKEN_URL", OFFLINE_COMMANDCODE_BASE)
+            .output()
+            .unwrap()
+    };
+    let first = assert_success(invoke());
+    assert!(
+        first.contains("needs re-login"),
+        "expected HTTP 401: {first}"
+    );
+    write_test_antigravity_credentials(&tmp, "renewed-fixture", "2100-01-01T00:00:00Z");
+    let second = assert_success(invoke());
+    assert!(
+        !second.contains("Gemini"),
+        "credential change bypassed the real-request floor: {second}"
+    );
 }

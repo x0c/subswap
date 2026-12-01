@@ -69,6 +69,48 @@ pub struct CollectionStatus {
     pub failures: u32,
     pub error: Option<String>,
     pub quotas: Vec<Quota>,
+    /// 仅本地零请求失败记录所检查的凭证指纹。
+    pub failed_credential: Option<String>,
+    /// 首次尝试在发送任何请求前由本地校验拒绝。
+    pub preflight_failure: bool,
+}
+
+impl CollectionStatus {
+    /// 本地零请求失败后，检查原生客户端是否已更换凭证。
+    pub async fn preflight_credential_changed(
+        &self,
+        provider: &dyn Provider,
+        id: &AccountId,
+    ) -> bool {
+        self.state == CollectionState::Failure
+            && self.error.as_deref().is_some_and(is_authentication_failure)
+            && credential_changed_after_preflight(
+                provider,
+                id,
+                self.preflight_failure,
+                self.failed_credential.as_deref(),
+            )
+            .await
+    }
+}
+
+async fn credential_changed_after_preflight(
+    provider: &dyn Provider,
+    id: &AccountId,
+    preflight_failure: bool,
+    failed_credential: Option<&str>,
+) -> bool {
+    if !preflight_failure {
+        return false;
+    }
+    let Some(failed) = failed_credential else {
+        return false;
+    };
+    provider
+        .quota_credential_fingerprint(id)
+        .await
+        .as_deref()
+        .is_some_and(|current| current != failed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -85,6 +127,12 @@ struct Record {
     quotas: Vec<Quota>,
     #[serde(default)]
     error: Option<String>,
+    /// 本地校验失败时实际检查的凭证哈希指纹。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_credential: Option<String>,
+    /// 首次尝试未发送任何请求时才允许新凭证解除本地失败退避。
+    #[serde(default)]
+    preflight_failure: bool,
 }
 
 /// 账号锁/记录文件序号，避免同一进程内多个异步任务临时文件重名。
@@ -135,6 +183,8 @@ pub fn read_status(
             failures: record.failures,
             error: record.error,
             quotas: record.quotas,
+            failed_credential: record.failed_credential,
+            preflight_failure: record.preflight_failure,
         })),
         None => Ok(None),
     }
@@ -252,6 +302,8 @@ fn invalidate_collection_state_sync(
         failures: 0,
         quotas: Vec::new(),
         error: Some("account removed; waiting for a fresh import".into()),
+        failed_credential: None,
+        preflight_failure: false,
     };
     let record_result = write_record(&record_path, &removed);
 
@@ -284,9 +336,21 @@ async fn collect_impl(
             observed_at: entry.cached_at,
         });
     }
-    if let Some(failure) =
-        cache.in_failure_backoff(provider_id, account_id, min_refresh, backoff_cap)
+    let current_credential = if cache
+        .failure(provider_id, account_id)
+        .is_some_and(|entry| entry.preflight_failure && entry.failed_credential.is_some())
     {
+        provider.quota_credential_fingerprint(id).await
+    } else {
+        None
+    };
+    if let Some(failure) = cache.in_failure_backoff_for_credential(
+        provider_id,
+        account_id,
+        min_refresh,
+        backoff_cap,
+        current_credential.as_deref(),
+    ) {
         // 失败退避只读缓存；协调记录里的截止时间用于并发等待者。
         emit(emit_metrics, provider_id, account_id, "deferred", None).await;
         return Err(Error::QuotaFetch(failure.error.clone()));
@@ -311,6 +375,8 @@ async fn collect_impl(
             cache_path,
             provider_id,
             account_id,
+            provider,
+            id,
             emit_metrics,
             wait_budget,
             min_refresh,
@@ -340,6 +406,8 @@ struct CoalesceWait<'a> {
     cache_path: &'a Path,
     provider_id: &'a str,
     account_id: &'a str,
+    provider: &'a dyn Provider,
+    id: &'a AccountId,
     emit_metrics: bool,
     wait_budget: StdDuration,
     min_refresh: StdDuration,
@@ -353,11 +421,15 @@ async fn wait_for_coalesced(wait: &CoalesceWait<'_>) -> Coalesced {
         cache_path,
         provider_id,
         account_id,
+        provider,
+        id,
         emit_metrics,
         wait_budget,
         min_refresh,
     } = *wait;
     let deadline = deadline_after(Utc::now(), wait_budget);
+    // 同一旧记录在等待期间会被反复读到；确认过的凭证变化不重复启动钥匙串读取。
+    let mut confirmed_changed_credential: Option<String> = None;
     loop {
         match read_record_async(&record_path(dir, stem)).await {
             Ok(Some(record)) => match record.state {
@@ -409,13 +481,39 @@ async fn wait_for_coalesced(wait: &CoalesceWait<'_>) -> Coalesced {
                         .next_attempt_at
                         .is_some_and(|deadline| deadline > Utc::now())
                     {
-                        emit(emit_metrics, provider_id, account_id, "coalesced", None).await;
-                        return Coalesced::Failed(Error::QuotaFetch(
-                            record
+                        let mut changed = false;
+                        if record.state == CollectionState::Failure
+                            && record
                                 .error
-                                .clone()
-                                .unwrap_or_else(|| "quota collection failed".into()),
-                        ));
+                                .as_deref()
+                                .is_some_and(is_authentication_failure)
+                            && record.preflight_failure
+                        {
+                            changed = record.failed_credential.as_ref().is_some_and(|failed| {
+                                confirmed_changed_credential.as_ref() == Some(failed)
+                            });
+                            if !changed {
+                                changed = credential_changed_after_preflight(
+                                    provider,
+                                    id,
+                                    true,
+                                    record.failed_credential.as_deref(),
+                                )
+                                .await;
+                                if changed {
+                                    confirmed_changed_credential = record.failed_credential.clone();
+                                }
+                            }
+                        }
+                        if !changed {
+                            emit(emit_metrics, provider_id, account_id, "coalesced", None).await;
+                            return Coalesced::Failed(Error::QuotaFetch(
+                                record
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "quota collection failed".into()),
+                            ));
+                        }
                     }
                 }
                 CollectionState::Removed => {
@@ -522,13 +620,27 @@ async fn fetch_with_lock(
                     });
                 }
                 CollectionState::Failure | CollectionState::Deferred => {
-                    emit(emit_metrics, provider_id, account_id, "deferred", None).await;
-                    return Err(Error::QuotaFetch(
-                        record
+                    let bypass_for_new_credential = record.state == CollectionState::Failure
+                        && record
                             .error
-                            .clone()
-                            .unwrap_or_else(|| "quota collection cooling down".into()),
-                    ));
+                            .as_deref()
+                            .is_some_and(is_authentication_failure)
+                        && credential_changed_after_preflight(
+                            provider,
+                            id,
+                            record.preflight_failure,
+                            record.failed_credential.as_deref(),
+                        )
+                        .await;
+                    if !bypass_for_new_credential {
+                        emit(emit_metrics, provider_id, account_id, "deferred", None).await;
+                        return Err(Error::QuotaFetch(
+                            record
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "quota collection cooling down".into()),
+                        ));
+                    }
                 }
                 CollectionState::Pending => {
                     // 锁已在本进程手里，说明原持有者已退出/取消；仍须尊重它落盘的请求下限。
@@ -554,6 +666,8 @@ async fn fetch_with_lock(
     record.observed_at = None;
     record.quotas.clear();
     record.error = Some("quota collection in progress".into());
+    record.failed_credential = None;
+    record.preflight_failure = false;
     write_record_async(&record_path, &record).await?;
 
     let slot_deadline = deadline_after(Utc::now(), slot_wait_budget(cfg));
@@ -595,6 +709,8 @@ async fn fetch_with_lock(
             record.failures = 0;
             record.quotas = quotas.clone();
             record.error = None;
+            record.failed_credential = None;
+            record.preflight_failure = false;
             if let Err(error) = write_record_async(&record_path, &record).await {
                 // 预约/结果记录写失败不回滚已拿到的真实数据；缓存仍会承担节流。
                 tracing::warn!(
@@ -629,13 +745,13 @@ async fn fetch_with_lock(
             let now = Utc::now();
             let failures = record.failures.saturating_add(1);
             let text = error.to_string();
-            let auth_failure = is_authentication_failure(&text);
             let mut status = None;
             let mut retry_deadline = None;
             if let Error::QuotaRateLimited { retry_at, .. } = &error {
                 status = Some(429);
                 retry_deadline = *retry_at;
             }
+            let auth_failure = status != Some(429) && is_authentication_failure(&text);
             let delay_ms = failure_delay_ms(cfg, failures, auth_failure);
             let mut next_attempt_at = deadline_after(now, millis(delay_ms));
             if let Some(server_deadline) = retry_deadline {
@@ -643,12 +759,19 @@ async fn fetch_with_lock(
                 next_attempt_at = next_attempt_at.max(server_deadline);
             }
 
+            let failed_credential = match &error {
+                Error::QuotaCredentialExpired { fingerprint, .. } => Some(fingerprint.clone()),
+                _ => None,
+            };
+            let preflight_failure = failed_credential.is_some();
             record.state = CollectionState::Failure;
             record.observed_at = None;
             record.next_attempt_at = Some(next_attempt_at);
             record.failures = failures;
             record.quotas.clear();
             record.error = Some(text.clone());
+            record.failed_credential = failed_credential.clone();
+            record.preflight_failure = preflight_failure;
             if let Err(write_error) = write_record_async(&record_path, &record).await {
                 tracing::warn!(
                     provider = provider_id,
@@ -657,7 +780,15 @@ async fn fetch_with_lock(
                     "quota collection failure state write failed"
                 );
             }
-            persist_failure(cache_path, provider_id, account_id, &text).await;
+            persist_failure(
+                cache_path,
+                provider_id,
+                account_id,
+                &text,
+                failed_credential,
+                preflight_failure,
+            )
+            .await;
             emit(
                 emit_metrics,
                 provider_id,
@@ -694,14 +825,27 @@ async fn persist_success(
 }
 
 /// 真实请求失败后的缓存失败退避。
-async fn persist_failure(cache_path: &Path, provider: &str, account_id: &str, error: &str) {
+async fn persist_failure(
+    cache_path: &Path,
+    provider: &str,
+    account_id: &str,
+    error: &str,
+    failed_credential: Option<String>,
+    preflight_failure: bool,
+) {
     let path = cache_path.to_path_buf();
     let provider = provider.to_string();
     let account_id = account_id.to_string();
     let error = error.to_string();
     let joined = tokio::task::spawn_blocking(move || {
         let mut cache = QuotaCache::load(&path);
-        cache.record_failure(&provider, &account_id, &error);
+        cache.record_failure_with_credential(
+            &provider,
+            &account_id,
+            &error,
+            failed_credential,
+            preflight_failure,
+        );
         cache.save(&path);
     })
     .await;
@@ -1056,7 +1200,10 @@ mod tests {
     enum Behavior {
         Success(Vec<Quota>),
         Fail(&'static str),
+        LocalExpired(&'static str),
+        FailThenLocalExpired,
         RateLimited(DateTime<Utc>),
+        RateLimitedWithAuthText(DateTime<Utc>),
         Block {
             started: Arc<Notify>,
             release: Arc<Notify>,
@@ -1068,6 +1215,9 @@ mod tests {
         id: &'static str,
         calls: Arc<AtomicUsize>,
         behavior: Arc<Mutex<Behavior>>,
+        credential: Arc<Mutex<Option<String>>>,
+        credential_reads: AtomicUsize,
+        credential_read_notify: Notify,
     }
 
     impl MockProvider {
@@ -1076,6 +1226,9 @@ mod tests {
                 id,
                 calls: Arc::new(AtomicUsize::new(0)),
                 behavior: Arc::new(Mutex::new(behavior)),
+                credential: Arc::new(Mutex::new(None)),
+                credential_reads: AtomicUsize::new(0),
+                credential_read_notify: Notify::new(),
             }
         }
 
@@ -1085,6 +1238,10 @@ mod tests {
 
         fn set_behavior(&self, behavior: Behavior) {
             *self.behavior.lock().unwrap() = behavior;
+        }
+
+        fn set_credential(&self, credential: &str) {
+            *self.credential.lock().unwrap() = Some(credential.into());
         }
     }
 
@@ -1111,13 +1268,28 @@ mod tests {
         }
 
         async fn query_quota(&self, _id: &AccountId) -> Result<Vec<Quota>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let behavior = self.behavior.lock().unwrap().clone();
             match behavior {
                 Behavior::Success(quotas) => Ok(quotas),
                 Behavior::Fail(message) => Err(Error::QuotaFetch(message.into())),
+                Behavior::LocalExpired(fingerprint) => Err(Error::QuotaCredentialExpired {
+                    message: "unauthorized: credential expired".into(),
+                    fingerprint: fingerprint.into(),
+                }),
+                Behavior::FailThenLocalExpired if call == 0 => {
+                    Err(Error::QuotaFetch("temporary network failure".into()))
+                }
+                Behavior::FailThenLocalExpired => Err(Error::QuotaCredentialExpired {
+                    message: "unauthorized: credential expired".into(),
+                    fingerprint: "old".into(),
+                }),
                 Behavior::RateLimited(retry_at) => Err(Error::QuotaRateLimited {
                     message: "usage returned 429 Too Many Requests".into(),
+                    retry_at: Some(retry_at),
+                }),
+                Behavior::RateLimitedWithAuthText(retry_at) => Err(Error::QuotaRateLimited {
+                    message: "upstream body mentions 401 unauthorized".into(),
                     retry_at: Some(retry_at),
                 }),
                 Behavior::Block {
@@ -1131,6 +1303,127 @@ mod tests {
                 }
             }
         }
+
+        async fn quota_credential_fingerprint(&self, _id: &AccountId) -> Option<String> {
+            self.credential_reads.fetch_add(1, Ordering::SeqCst);
+            self.credential_read_notify.notify_one();
+            self.credential.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn local_preflight_uses_the_rejected_fingerprint_even_if_live_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("quota_cache.json");
+        let provider = MockProvider::new("mock", Behavior::LocalExpired("old"));
+        // 模拟原生客户端在本地过期检查和失败落盘之间已更新凭证。
+        provider.set_credential("new");
+        let id = AccountId("a".into());
+        let cfg = test_settings();
+        collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        let status = read_status(&cache_path, "mock", "a").unwrap().unwrap();
+        assert!(status.preflight_failure);
+        assert_eq!(status.failed_credential.as_deref(), Some("old"));
+        provider.set_behavior(Behavior::Success(vec![quota(7)]));
+        let reading = collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(reading.quotas[0].used, 7);
+        assert_eq!(provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn coalesced_wait_does_not_return_a_preflight_error_for_the_old_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("quota_cache.json");
+        let provider = Arc::new(MockProvider::new("mock", Behavior::LocalExpired("old")));
+        provider.set_credential("old");
+        let id = AccountId("a".into());
+        let cfg = test_settings();
+        collect_quota_at(provider.as_ref(), &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        provider.set_credential("new");
+        provider.set_behavior(Behavior::Success(vec![quota(7)]));
+        let lock = try_account_lock(coordination_dir(&cache_path), account_stem("mock", "a"))
+            .await
+            .unwrap()
+            .unwrap();
+        let worker_provider = provider.clone();
+        let worker_path = cache_path.clone();
+        let worker_cfg = cfg.clone();
+        let worker = tokio::spawn(async move {
+            collect_quota_at(worker_provider.as_ref(), &id, &worker_path, &worker_cfg).await
+        });
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            loop {
+                let notified = provider.credential_read_notify.notified();
+                if provider.credential_reads.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("coalesced waiter must examine the new credential");
+        assert!(!worker.is_finished(), "waiter returned the old failure");
+        // 跨过多个 50ms 轮询周期，同一旧记录只能读取一次凭证。
+        tokio::time::sleep(StdDuration::from_millis(180)).await;
+        assert_eq!(provider.credential_reads.load(Ordering::SeqCst), 2);
+        drop(lock);
+        let reading = worker.await.unwrap().unwrap();
+        assert_eq!(reading.quotas[0].used, 7);
+    }
+
+    #[tokio::test]
+    async fn local_expiry_after_a_previous_attempt_keeps_the_request_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("quota_cache.json");
+        let provider = MockProvider::new("mock", Behavior::FailThenLocalExpired);
+        provider.set_credential("new");
+        let id = AccountId("a".into());
+        let mut cfg = test_settings();
+        cfg.quota.fetch_retries = 1;
+        collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        let status = read_status(&cache_path, "mock", "a").unwrap().unwrap();
+        assert!(!status.preflight_failure);
+        provider.set_behavior(Behavior::Success(vec![quota(7)]));
+        collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            provider.calls(),
+            2,
+            "previous attempt keeps its request floor"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_with_auth_text_never_bypasses_server_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("quota_cache.json");
+        let retry_at = Utc::now() + Duration::minutes(30);
+        let provider = MockProvider::new("mock", Behavior::RateLimitedWithAuthText(retry_at));
+        provider.set_credential("old");
+        let id = AccountId("a".into());
+        let cfg = test_settings();
+        collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        let status = read_status(&cache_path, "mock", "a").unwrap().unwrap();
+        assert!(status.next_attempt_at.unwrap() >= retry_at);
+        assert!(!status.preflight_failure);
+        assert!(status.failed_credential.is_none());
+        provider.set_credential("new");
+        provider.set_behavior(Behavior::Success(vec![quota(7)]));
+        collect_quota_at(&provider, &id, &cache_path, &cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(provider.calls(), 1, "429 must survive a credential change");
     }
 
     #[tokio::test]
@@ -1440,6 +1733,8 @@ mod tests {
             failures: 0,
             quotas: Vec::new(),
             error: None,
+            failed_credential: None,
+            preflight_failure: false,
         };
         write_record(&record_path(&dir, &account_stem("mock", "a")), &record).unwrap();
 

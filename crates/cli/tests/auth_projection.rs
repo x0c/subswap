@@ -74,6 +74,32 @@ fn synthetic_jwt(exp: i64) -> String {
 }
 
 #[test]
+fn auth_does_not_rewrite_existing_secret_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, registry) = stores(&tmp);
+    let access = synthetic_jwt(4_102_444_800);
+    let raw = serde_json::json!({
+        "tokens": {"access_token": access, "refresh_token": "synthetic-refresh"}
+    })
+    .to_string();
+    store.set("codex", "fixture", "auth_json", &raw).unwrap();
+    let mut saved = account("codex", "fixture", true);
+    saved.label = format!("sk-{}", "a".repeat(32));
+    registry.upsert(saved).unwrap();
+    let before = std::fs::read(registry.path()).unwrap();
+
+    let auth = isolated_subswap(&tmp)
+        .args(["auth", "codex/fixture"])
+        .output()
+        .unwrap();
+    assert!(auth.status.success(), "auth command must succeed");
+    assert!(
+        std::fs::read(registry.path()).unwrap() == before,
+        "auth must not rewrite existing account labels"
+    );
+}
+
+#[test]
 fn codex_auth_projects_only_access_token_and_expiry() {
     let tmp = tempfile::tempdir().unwrap();
     let (store, registry) = stores(&tmp);

@@ -35,7 +35,7 @@ pub struct ValidEntry {
     pub cached_at: DateTime<Utc>,
 }
 
-/// 连续查询失败的记录，用于失败退避。只存错误摘要，不含任何凭证。
+/// 连续查询失败的记录，用于失败退避。只存错误摘要与凭证哈希指纹，不含任何凭证原文。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureEntry {
     /// 最近一次失败时间。
@@ -44,6 +44,12 @@ pub struct FailureEntry {
     pub consecutive: u32,
     /// 最近一次失败的错误文本，退避期间原样复用给展示层。
     pub error: String,
+    /// 本地校验失败时实际检查的凭证哈希指纹，不含凭证原文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_credential: Option<String>,
+    /// 仅首次尝试在发送任何请求之前被本地校验拒绝时为真。
+    #[serde(default)]
+    pub preflight_failure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -258,9 +264,22 @@ impl QuotaCache {
     /// 失败结果不进 `entries`（不能拿失败当数据用），单独记在这里只为算退避窗口。
     /// 鉴权失败还会丢掉旧的成功缓存，避免下一屏把过期 0% 当成真实余量。
     pub fn record_failure(&mut self, provider: &str, account_id: &str, error: &str) {
+        self.record_failure_with_credential(provider, account_id, error, None, false);
+    }
+
+    /// 记一次查询失败；本地零请求失败可附带实际检查的凭证指纹。
+    pub fn record_failure_with_credential(
+        &mut self,
+        provider: &str,
+        account_id: &str,
+        error: &str,
+        failed_credential: Option<String>,
+        preflight_failure: bool,
+    ) {
         let key = cache_key(provider, account_id);
         let now = Utc::now();
-        if is_authentication_failure(error) {
+        let auth_failure = is_authentication_failure(error);
+        if auth_failure {
             self.entries.remove(&key);
             self.dirty_entries.insert(key.clone());
             // 鉴权失败同时是「成功缓存失效」事件；用墓碑防止旧进程把它写回来。
@@ -278,6 +297,8 @@ impl QuotaCache {
                 failed_at: now,
                 consecutive,
                 error: error.to_string(),
+                preflight_failure: auth_failure && preflight_failure && failed_credential.is_some(),
+                failed_credential: auth_failure.then_some(failed_credential).flatten(),
             },
         );
         self.dirty_failures.insert(key.clone());
@@ -324,14 +345,32 @@ impl QuotaCache {
         base: std::time::Duration,
         cap: std::time::Duration,
     ) -> Option<&FailureEntry> {
+        self.in_failure_backoff_for_credential(provider, account_id, base, cap, None)
+    }
+
+    /// 本地零请求失败可在凭证变化后解除退避；已发出的请求与 429 仍遵守原有下限。
+    pub fn in_failure_backoff_for_credential(
+        &self,
+        provider: &str,
+        account_id: &str,
+        base: std::time::Duration,
+        cap: std::time::Duration,
+        current_credential: Option<&str>,
+    ) -> Option<&FailureEntry> {
         let entry = self.failures.get(&cache_key(provider, account_id))?;
+        let auth_failure = is_authentication_failure(&entry.error);
+        if auth_failure && entry.preflight_failure {
+            if let (Some(failed), Some(current)) =
+                (entry.failed_credential.as_deref(), current_credential)
+            {
+                if failed != current {
+                    return None;
+                }
+            }
+        }
         // 401/403 往往会在原生客户端刚刷新凭据后立刻恢复。仍保留一个基础窗口避免请求风暴，
         // 但不把旧鉴权失败指数退避到 15 分钟，否则用户明明已经恢复登录仍会长期看到旧错误。
-        let effective_cap = if is_authentication_failure(&entry.error) {
-            base
-        } else {
-            cap
-        };
+        let effective_cap = if auth_failure { base } else { cap };
         let backoff = failure_backoff(base, effective_cap, entry.consecutive);
         let age = Utc::now() - entry.failed_at;
         // age 为负(时钟回拨)时视为已过窗口，保守地允许重查。
@@ -575,6 +614,13 @@ fn cache_key(provider: &str, account_id: &str) -> String {
 /// 这类错误不得把旧 quota 缓存当可用余量展示，也不得成为自动切换候选。
 pub fn is_authentication_failure(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("rate limited")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        return false;
+    }
     lower.contains("401")
         || lower.contains("403")
         || lower.contains("unauthorized")
@@ -669,6 +715,68 @@ mod tests {
         assert!(cache
             .fresh("claude", "b@x.com", std::time::Duration::from_secs(90))
             .is_none());
+    }
+
+    #[test]
+    fn only_local_preflight_failure_lifts_when_credential_changes() {
+        let base = std::time::Duration::from_secs(90);
+        let cap = std::time::Duration::from_secs(900);
+        let mut cache = QuotaCache::default();
+
+        cache.record_failure_with_credential(
+            "antigravity",
+            "a@x.com",
+            "access token unauthorized: credential expired",
+            Some("fp-old".into()),
+            true,
+        );
+        // 同一凭证 → 仍在退避。
+        assert!(cache
+            .in_failure_backoff_for_credential("antigravity", "a@x.com", base, cap, Some("fp-old"))
+            .is_some());
+        // 指纹未知 → 保守退避。
+        assert!(cache
+            .in_failure_backoff_for_credential("antigravity", "a@x.com", base, cap, None)
+            .is_some());
+        // 原生客户端已续期 → 立即解除。
+        assert!(cache
+            .in_failure_backoff_for_credential("antigravity", "a@x.com", base, cap, Some("fp-new"))
+            .is_none());
+
+        // 已发出的 401 请求仍保留请求间隔。
+        cache.record_failure_with_credential(
+            "antigravity",
+            "remote@x.com",
+            "quota HTTP 401: needs re-login",
+            Some("fp-old".into()),
+            false,
+        );
+        assert!(cache
+            .in_failure_backoff_for_credential(
+                "antigravity",
+                "remote@x.com",
+                base,
+                cap,
+                Some("fp-new")
+            )
+            .is_some());
+
+        // 即使 429 响应正文包含 401，也不记录指纹或绕过退避。
+        cache.record_failure_with_credential(
+            "antigravity",
+            "b@x.com",
+            "429 rate limited: upstream said 401 unauthorized",
+            Some("fp-old".into()),
+            true,
+        );
+        assert!(cache
+            .failure("antigravity", "b@x.com")
+            .unwrap()
+            .failed_credential
+            .is_none());
+        assert!(cache
+            .in_failure_backoff_for_credential("antigravity", "b@x.com", base, cap, Some("fp-new"))
+            .is_some());
     }
 
     #[test]
