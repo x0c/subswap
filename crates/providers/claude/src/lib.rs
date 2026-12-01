@@ -212,9 +212,11 @@ impl ClaudeProvider {
             priority: 100,
             extra,
         };
-        // label 只用于展示：用户把 Key 贴进 `--name` 时改存渠道名，registry 里绝不留密钥原文。
+        // label 只用于展示：用户把 Key 贴进 `--name` 时改存渠道名，registry 里绝不留密钥原文；
+        // 同 Provider 内与已有账号撞名时退回 id，避免 `swap <label>` 变歧义。
+        let others = self.registry.list_by_provider(PROVIDER_ID)?;
         let account = Account {
-            label: account.display_label(),
+            label: account.unique_display_label(&others),
             ..account
         };
         self.registry.upsert(account.clone())?;
@@ -1338,6 +1340,13 @@ fn validate_api_id(id: &str) -> Result<()> {
     {
         return Err(Error::Config(
             "Claude API id must use only letters, numbers, '-', '_' or '.'".into(),
+        ));
+    }
+    // id 会被 CLI / JSON / 日志原样打印，绝不能是密钥；报错里也不回显它。
+    if subswap_core::looks_like_secret(id) {
+        return Err(Error::Config(
+            "Claude API id looks like an API key; pass a human-readable --name (or an explicit --id)"
+                .into(),
         ));
     }
     Ok(())

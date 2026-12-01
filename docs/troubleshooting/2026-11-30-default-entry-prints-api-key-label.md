@@ -28,15 +28,23 @@ Two separate gaps:
 - `crates/core/src/label.rs` is the single authority:
   - `Account::display_label()` — secret-looking label → `extra.channel` → known channel name from
     `api_config.base_url` / `pi_api.base_url` (e.g. `api.deepseek.com` → `DeepSeek`) → endpoint host
-    → account id → `API account`. The raw label is never returned when it looks like a key.
-  - `repair_secret_labels()` — at `AppContext::build`, rewrites a stored label that equals a value in
-    the `CredentialStore` (exact match, plus key-prefixed labels ≥ 20 chars) to the channel name, so
-    `registry.toml` stops holding the secret. Idempotent; registry labels that merely look long are
-    left alone.
+    → account id → `API account`. The raw label is never returned when it looks like a key, and a
+    secret-looking id is not returned either. Secret detection covers `sk-`/`oc_sk_`/GitHub/Slack/AWS
+    and Volcengine AK prefixes, long base64 (`+ / =`), `KEY=value` pastes and
+    `Authorization: Bearer <token>`; canonical UUID ids and already-masked labels (`sk-…1234`) stay.
+  - `repair_secret_labels()` — at `AppContext::build`, rewrites a stored label that either equals a
+    value in the `CredentialStore` (exact match) or carries a key prefix with ≥ 20 chars, so
+    `registry.toml` stops holding the secret. Two accounts on one channel keep unique names: the
+    first gets the channel name, later ones fall back to their id. Idempotent — a run that changes
+    nothing does not write.
 - Every display surface now uses `display_label()`: default entry rendering, `subswap --json`,
-  the auto-swap notice and `status --json`.
-- `ClaudeProvider::add_api` / `codex::add_api` store the sanitized label, so a key typed into
-  `--name` never lands in `registry.toml` again.
+  the auto-swap notice, `status --json`, and the name written into `~/.codex/config.toml`.
+- `ClaudeProvider::add_api` / `codex::add_api` store the sanitized, provider-unique label, so a key
+  typed into `--name` never lands in `registry.toml` again; a secret-looking `--id` is rejected
+  (account ids are printed as identity and are never rewritten).
+
+Labels remain the account *display* name: `swap`/`rm` still resolve stored labels, so a repaired
+label changes which textual reference resolves — `swap N` and `swap provider/id` are unaffected.
 
 `CredentialStore::contains_value()` exists for the exact-match repair; the system-keyring backend
 cannot enumerate entries and keeps the default `false`, where the display sanitizer still protects
@@ -44,9 +52,17 @@ the terminal.
 
 ## Verification
 
-`crates/core/src/label.rs` unit tests, `render.rs` row test, and
-`cli_surface.rs::default_entry_never_prints_api_key_labels` (isolated `SUBSWAP_HOME`, one Claude API
-account added with `--name <key>`, bare `subswap` and `subswap --json` both asserted key-free).
+`crates/core/src/label.rs` unit tests (detection shapes, secret id fallback, repair idempotency and
+per-provider dedupe), `render.rs` row test, `default.rs` auto-swap text tests, and isolated CLI runs:
+`cli_surface.rs::add_api_never_stores_or_prints_a_key_as_label` (one Claude API account added with
+`--name <key>`; bare `subswap`, its `--json` payload and `registry.toml` all asserted key-free) and
+`add_api_rejects_a_key_used_as_the_account_id`.
+
+Known limit: `registry.toml` still has no cross-process file lock (`AccountRegistry::save` is
+tmp+rename only), so the repair shares the pre-existing lost-update window of `upsert`; it writes
+once, when a secret label is actually repaired. `CredentialStore::contains_value()` is a `FileStore`
+exact match; keyring backends cannot enumerate and keep the default `false`, where the display
+sanitizer still protects output.
 
 ## Related
 

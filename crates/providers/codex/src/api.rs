@@ -103,9 +103,11 @@ pub fn add_api(
         priority: 100,
         extra,
     };
-    // label 只用于展示：用户把 Key 贴进 `--name` 时改存渠道名，registry 里绝不留密钥原文。
+    // label 只用于展示：用户把 Key 贴进 `--name` 时改存渠道名，registry 里绝不留密钥原文；
+    // 同 Provider 内与已有账号撞名时退回 id，避免 `swap <label>` 变歧义。
+    let others = registry.list_by_provider(PROVIDER_ID)?;
     let account = Account {
-        label: account.display_label(),
+        label: account.unique_display_label(&others),
         ..account
     };
     registry.upsert(account.clone())?;
@@ -120,6 +122,12 @@ fn validate_id(id: &str) -> Result<()> {
     {
         return Err(Error::Provider(
             "id may contain only letters, numbers, '.', '@', '_' and '-'".into(),
+        ));
+    }
+    // id 会被 CLI / JSON / 日志原样打印，绝不能是密钥；报错里也不回显它。
+    if subswap_core::looks_like_secret(id) {
+        return Err(Error::Provider(
+            "id looks like an API key; pass a human-readable --name (or an explicit --id)".into(),
         ));
     }
     Ok(())
@@ -236,7 +244,8 @@ fn render_api_config(account: &Account, home: &Path) -> Result<String> {
     // TOML 顶层标量必须位于首个 table 前；toml_edit 会负责序列化合法结构。
     doc["model"] = toml_edit::value(config.model);
     doc["model_provider"] = toml_edit::value(PROVIDER_KEY);
-    doc["model_providers"][PROVIDER_KEY]["name"] = toml_edit::value(account.label.clone());
+    // 展示名同样走脱敏入口：历史遗留的密钥 label 不写进用户客户端配置。
+    doc["model_providers"][PROVIDER_KEY]["name"] = toml_edit::value(account.display_label());
     doc["model_providers"][PROVIDER_KEY]["base_url"] =
         toml_edit::value(config.base_url.trim_end_matches('/'));
     doc["model_providers"][PROVIDER_KEY]["wire_api"] = toml_edit::value("responses");

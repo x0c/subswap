@@ -239,7 +239,8 @@ fn auto_swap_success_text(
         .find(|a| a.account.id == *to)
         .and_then(|a| {
             let label = a.account.display_label();
-            if label.trim().is_empty() || label == a.account.id.0 {
+            // 展示名就是账号引用时不再重复（空 label / 历史保留的 id 形态）。
+            if label == a.account.display_id() {
                 None
             } else {
                 Some(label)
@@ -1091,6 +1092,16 @@ mod tests {
                 None,
             ),
             "auto: swapped to user@example.com"
+        );
+    }
+
+    #[test]
+    fn auto_swap_success_text_never_prints_a_secret_label() {
+        let snap = snap_with_account("deepseek", "sk-dummy-key-0001");
+
+        assert_eq!(
+            auto_swap_success_text(&snap, &AccountId("deepseek".into()), None),
+            "auto: swapped"
         );
     }
 
