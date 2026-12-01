@@ -215,7 +215,7 @@ fn print_quota_json(snapshots: &[ProviderSnapshot]) -> Result<()> {
             accounts.push(AccountQuotaJson {
                 id: awq.account.id.0.clone(),
                 provider: awq.account.provider.clone(),
-                label: awq.account.label.clone(),
+                label: awq.account.display_label(),
                 active: awq.account.active,
                 billing: awq.account.billing().to_string(),
                 fetch_state,
@@ -238,11 +238,11 @@ fn auto_swap_success_text(
         .iter()
         .find(|a| a.account.id == *to)
         .and_then(|a| {
-            let label = a.account.label.trim();
-            if label.is_empty() || label == a.account.id.0.as_str() {
+            let label = a.account.display_label();
+            if label.trim().is_empty() || label == a.account.id.0 {
                 None
             } else {
-                Some(label.to_string())
+                Some(label)
             }
         });
 

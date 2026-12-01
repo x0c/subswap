@@ -79,6 +79,9 @@
 - `subswap auth` 是受信本机消费者的 secret IPC：只返回当前 access token / API key，**绝不返回 refresh token**；
   Provider 通过 `Provider::request_credential` 或 `EnvIsolatedProvider` 声明投影，未声明者明确报错。
   消费者不得把 stdout 写入日志、会话或通知；按过期/短 TTL 缓存，账号请求失败后丢弃重读。
+- 账号 `label` 只是展示名，CLI 输出、`--json`、日志与 `registry.toml` 都不得出现密钥原文：
+  一律经 `Account::display_label()`（疑似密钥 → 渠道名）与 `repair_secret_labels`，
+  见 [docs/troubleshooting/2026-11-30-default-entry-prints-api-key-label.md](~/Codes/Subswap/docs/troubleshooting/2026-11-30-default-entry-prints-api-key-label.md)。
 - Pi 插件保持全程无感：不注入提示词或系统上下文、不注册聊天命令、不发通知、不打印插件错误；
   补位只在原生请求流内完成，未恢复错误保持 Pi 原生行为。
 - 共享逻辑禁止绑定具体 Provider：`core` / `cli` / `daemon` 不得出现 `provider == "<某id>"` 这类

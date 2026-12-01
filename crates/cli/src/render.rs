@@ -413,14 +413,13 @@ fn render_grouped_quotas(
 }
 
 pub fn account_name(awq: &AccountWithQuotas) -> String {
-    if awq.account.label.trim().is_empty() {
-        account_ref(&awq.account.id.0)
-    } else {
-        awq.account.label.clone()
-    }
+    // 展示名统一走 core 的脱敏入口：registry 里历史遗留的密钥 label 绝不打印原文。
+    awq.account.display_label()
 }
 
 /// 把形如 `org-foo::alice@x.com` 的复合 id 截取展示用尾段。
+///
+/// 只处理 id（`login →` 回执等）；账号名一律走 [`subswap_core::Account::display_label`]。
 pub fn account_ref(value: &str) -> String {
     value
         .rsplit_once("::")
@@ -1162,5 +1161,26 @@ mod tests {
             !text.contains("-- ["),
             "must never emit mystery `--`: {text}"
         );
+    }
+
+    #[test]
+    fn secret_label_renders_channel_name_never_the_key() {
+        let mut api = make_awq("deepseek", true, QuotaFetchState::Ready);
+        let key = "sk-dummy-key-0001";
+        api.account.label = key.into();
+        api.account.extra.insert("manual_only".into(), true.into());
+        api.account.extra.insert(
+            "api_config".into(),
+            serde_json::json!({ "base_url": "https://api.deepseek.com/anthropic" }),
+        );
+        let snap = ProviderSnapshot {
+            provider: "claude".into(),
+            pool_semantics: QuotaPoolSemantics::Stacked,
+            accounts: vec![api],
+        };
+        let text = render_to_string(&[snap], &[], false);
+        assert!(text.contains("DeepSeek"), "{text}");
+        assert!(text.contains("custom"), "{text}");
+        assert!(!text.contains(key), "key leaked into rendered row: {text}");
     }
 }

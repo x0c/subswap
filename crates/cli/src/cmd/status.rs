@@ -9,7 +9,7 @@
 //!   只能是追加式（Swift `Codable` 会忽略未知 key）。
 //! - 账号的 `cached_at` 是**原始观测时间**，不是本次快照的 `generated_at`。快照新生成
 //!   不代表额度数据新鲜；过期数据通过 `fetch_state = "stale"` 明确标记。
-//! - 不输出疑似密钥的 label；API Key 类账号改用端点 host 或通用安全标签。
+//! - 不输出疑似密钥的 label；统一走 `Account::display_label()`（密钥 label 改成渠道名）。
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -247,12 +247,12 @@ fn status_account(
         id,
         provider,
         provider_display_name: provider_display_name.to_string(),
-        display_label: safe_label(&account),
+        display_label: account.display_label(),
         active: account.active,
         billing: account.billing().to_string(),
         manual_only: account.manual_only(),
-        channel: account_channel(&account),
-        endpoint: account_endpoint(&account),
+        channel: account.channel().map(str::to_string),
+        endpoint: account.api_endpoint().map(str::to_string),
         model: account_model(&account),
         fetch_state,
         error,
@@ -371,40 +371,6 @@ fn provider_display_name(provider: &str) -> String {
     .to_string()
 }
 
-/// `extra.channel` 直透（Pi 池与部分 API 账号有；无则省略）。
-fn account_channel(account: &Account) -> Option<String> {
-    account
-        .extra
-        .get("channel")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
-/// 端点：优先 Pi `pi_api.base_url`，回退通用 `api_config.base_url`（Claude/Volcengine 只读兼容）。
-fn account_endpoint(account: &Account) -> Option<String> {
-    if let Some(url) = account
-        .extra
-        .get("pi_api")
-        .and_then(|v| v.get("base_url"))
-        .and_then(|v| v.as_str())
-    {
-        let url = url.trim();
-        if !url.is_empty() {
-            return Some(url.to_string());
-        }
-    }
-    account
-        .extra
-        .get("api_config")
-        .and_then(|v| v.get("base_url"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
 /// 模型：优先 Pi `pi_api.model`，回退通用 `api_config.model`。
 fn account_model(account: &Account) -> Option<String> {
     if let Some(model) = account
@@ -426,72 +392,6 @@ fn account_model(account: &Account) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-}
-
-/// 输出到 UI / 日志前把疑似密钥的 label 换成安全标签。
-///
-/// 已有 `sk-…1234` 这类主动脱敏标签保持原样；API 账号优先显示 endpoint host。
-fn safe_label(account: &Account) -> String {
-    let label = account.label.trim();
-    if label.is_empty() {
-        return account.id.0.clone();
-    }
-    if label.contains('…') {
-        return label.to_string();
-    }
-    if !contains_secret_token(label) {
-        return label.to_string();
-    }
-    if let Some(host) = api_host(account) {
-        return format!("API · {host}");
-    }
-    "API account".to_string()
-}
-
-/// label 本身或其中任一 token 像密钥时整体脱敏。
-fn contains_secret_token(label: &str) -> bool {
-    looks_like_secret(label) || label.split_whitespace().any(looks_like_secret)
-}
-
-fn looks_like_secret(text: &str) -> bool {
-    const PREFIXES: [&str; 9] = [
-        "sk-",
-        "pk-",
-        "rk-",
-        "oc_sk_",
-        "ghp_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "Bearer ",
-    ];
-    if PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
-        return true;
-    }
-    // 长、无空格、无 @，且只由 token 常见字符组成：按密钥处理。
-    text.len() >= 32
-        && !text.contains(char::is_whitespace)
-        && !text.contains('@')
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
-}
-
-fn api_host(account: &Account) -> Option<String> {
-    // Pi 抽屉的端点在 `pi_api.base_url`；其他 API 账号在 `api_config.base_url`。
-    let base_url = account
-        .extra
-        .get("pi_api")
-        .and_then(|v| v.get("base_url"))
-        .and_then(|v| v.as_str())
-        .or_else(|| account.extra.get("api_config")?.get("base_url")?.as_str())?
-        .trim();
-    let after_scheme = base_url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(base_url);
-    let host = after_scheme.split('/').next()?.split('@').next_back()?;
-    (!host.is_empty()).then(|| host.to_string())
 }
 
 fn compact_error(error: &str) -> String {
@@ -664,10 +564,24 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_secret_catches_opencode_keys_not_redacted_labels() {
-        assert!(looks_like_secret("oc_sk_short"));
-        assert!(looks_like_secret("oc_sk_000000000000_test9999"));
-        assert!(!looks_like_secret("opencode-go …9999"));
-        assert!(!looks_like_secret("opencode-zen …9999"));
+    fn status_account_uses_core_display_label() {
+        // 渠道名取自端点；密钥原文永不出现在展示名里（详细判定见 core::label 单测）。
+        let account = Account {
+            provider: "claude".into(),
+            id: AccountId("deepseek".into()),
+            label: "sk-dummy-key-0003".into(),
+            active: true,
+            created_at: Utc::now(),
+            last_used_at: None,
+            priority: 100,
+            extra: serde_json::json!({
+                "manual_only": true,
+                "api_config": { "base_url": "https://api.deepseek.com/anthropic" }
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        };
+        assert_eq!(account.display_label(), "DeepSeek");
     }
 }

@@ -52,6 +52,11 @@ impl AppContext {
             KeyringStore::new(),
         ));
         let registry = Arc::new(AccountRegistry::from_default_paths()?);
+        // 历史版本可能把 API Key 存成账号 label（见 docs/troubleshooting/2026-11-30）：
+        // 展示层已脱敏，这里把落盘原文改写回渠道名，registry 不再保留密钥。幂等。
+        if let Err(e) = subswap_core::repair_secret_labels(&registry, store.as_ref()) {
+            tracing::warn!(err = %e, "repair secret account labels failed; continuing");
+        }
         subswap_provider_opencode::migrate_legacy_api_keys(store.as_ref(), &registry)?;
         // 顶层 volcengine 一次性搬进 Pi 抽屉（幂等；无 volcengine 账号时 no-op），
         // 再为旧版迁移误删 AK/SK 的 pi 账号从残留恢复（无残留则 warn，不管）。

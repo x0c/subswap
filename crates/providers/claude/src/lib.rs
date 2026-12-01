@@ -212,6 +212,11 @@ impl ClaudeProvider {
             priority: 100,
             extra,
         };
+        // label 只用于展示：用户把 Key 贴进 `--name` 时改存渠道名，registry 里绝不留密钥原文。
+        let account = Account {
+            label: account.display_label(),
+            ..account
+        };
         self.registry.upsert(account.clone())?;
         Ok(account)
     }

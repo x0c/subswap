@@ -21,6 +21,10 @@
 
 `add-api` / `login` / `swap <目标>` / `rm` 成功后的 status-after-action 见下节。
 
+### 账号展示名与密钥
+
+账号 `label` 只是展示名：默认入口、`subswap --json` 的 `label`、`status --json` 的 `display_label`、自动切换提示与日志一律经 `Account::display_label()` 解析，疑似密钥的 label 永不打印原文，改用渠道名（`extra.channel` → 端点推出的渠道，如 `api.deepseek.com` → `DeepSeek` → 端点 host → 账号 id）。`add-api` 把用户贴进 `--name` 的密钥写成渠道名；启动时 `repair_secret_labels` 把已落盘、且确实等于 CredentialStore 里某个值的 label 改回渠道名（幂等，用户自取的长名字不动）。密钥只存 CredentialStore，`registry.toml` 不得出现。详见 [troubleshooting/2026-11-30](troubleshooting/2026-11-30-default-entry-prints-api-key-label.md)。
+
 ### 只读状态快照（`status`）
 
 `subswap status --json` 是 GUI 与 widget 的唯一读取入口。它只读 `<config>/registry.toml`、`<cache>/quota_cache.json` 与本机请求指标文件，**不构造 Provider**，因此不会读取原生客户端钥匙串、启动客户端进程或访问网络。
