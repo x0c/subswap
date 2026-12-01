@@ -45,6 +45,15 @@ pub struct AppContext {
 
 impl AppContext {
     pub fn build() -> Result<Self> {
+        Self::build_with_label_repair(true)
+    }
+
+    /// 只读入口不得把现有账号展示名写回 registry。
+    pub fn build_without_label_repair() -> Result<Self> {
+        Self::build_with_label_repair(false)
+    }
+
+    fn build_with_label_repair(repair_labels: bool) -> Result<Self> {
         // 凭证后端：明文文件 + 旧钥匙串懒迁移。避免 macOS 每次读凭证弹钥匙串授权框。
         let paths = AppPaths::resolve()?;
         let store: Arc<dyn CredentialStore> = Arc::new(FileStore::with_legacy_keyring(
@@ -54,8 +63,10 @@ impl AppContext {
         let registry = Arc::new(AccountRegistry::from_default_paths()?);
         // 历史版本可能把 API Key 存成账号 label（见 docs/troubleshooting/2026-11-30）：
         // 展示层已脱敏，这里把落盘原文改写回渠道名，registry 不再保留密钥。幂等。
-        if let Err(e) = subswap_core::repair_secret_labels(&registry, store.as_ref()) {
-            tracing::warn!(err = %e, "repair secret account labels failed; continuing");
+        if repair_labels {
+            if let Err(e) = subswap_core::repair_secret_labels(&registry, store.as_ref()) {
+                tracing::warn!(err = %e, "repair secret account labels failed; continuing");
+            }
         }
         subswap_provider_opencode::migrate_legacy_api_keys(store.as_ref(), &registry)?;
         // 顶层 volcengine 一次性搬进 Pi 抽屉（幂等；无 volcengine 账号时 no-op），

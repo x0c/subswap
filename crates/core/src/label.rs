@@ -51,7 +51,10 @@ pub fn looks_like_secret(text: &str) -> bool {
     if text.contains('…') || is_uuid(text) {
         return false;
     }
-    if SECRET_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
+    if SECRET_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
         return true;
     }
     // 长、无空格、无 @，且只由 token 常见字符组成（含 base64 的 `+`/`/`/`=`）：按密钥处理。
@@ -101,16 +104,16 @@ pub fn label_looks_like_secret(label: &str) -> bool {
 
 /// 带密钥前缀且长度足够：基本不可能是人起的名字（用于落盘修复，比展示判定更严格）。
 fn has_secret_prefix(text: &str) -> bool {
-    text.len() >= 20 && SECRET_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+    text.len() >= 20
+        && SECRET_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
 }
 
 /// endpoint 的 host（去掉 scheme、path、query 与用户信息）。
 pub fn endpoint_host(url: &str) -> Option<&str> {
     let rest = url.trim();
-    let rest = rest
-        .split_once("://")
-        .map(|(_, tail)| tail)
-        .unwrap_or(rest);
+    let rest = rest.split_once("://").map(|(_, tail)| tail).unwrap_or(rest);
     let authority = rest.split(['/', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?;
     (!host.is_empty()).then_some(host)
@@ -198,23 +201,23 @@ pub fn repair_secret_labels(
         .collect();
     let mut planned: Vec<(usize, String)> = Vec::new();
     let mut changed = 0usize;
-    for index in 0..accounts.len() {
-        let label = accounts[index].label.trim().to_string();
+    for (index, account) in accounts.iter().enumerate() {
+        let label = account.label.trim().to_string();
         if !label_looks_like_secret(&label) {
             continue;
         }
         if !has_secret_prefix(&label) && !store.contains_value(&label)? {
             continue;
         }
-        let mut next = accounts[index].display_label();
-        if !used.insert((accounts[index].provider.clone(), next.clone())) {
-            let id = accounts[index].display_id();
+        let mut next = account.display_label();
+        if !used.insert((account.provider.clone(), next.clone())) {
+            let id = account.display_id();
             next = if !id.trim().is_empty() && !looks_like_secret(&id) {
                 id
             } else {
                 "API account".into()
             };
-            used.insert((accounts[index].provider.clone(), next.clone()));
+            used.insert((account.provider.clone(), next.clone()));
         }
         // 已经是安全形态就不写盘：保证幂等，别让启动路径每次全量重写 registry。
         if next == label {
@@ -277,7 +280,9 @@ mod tests {
             "Authorization: Bearer testbearertoken0000000"
         ));
         // base64 的 `/`、`=` 与 AWS / 火山 AK 前缀。
-        assert!(looks_like_secret("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(looks_like_secret(
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        ));
         assert!(looks_like_secret("AKIAIOSFODNN7EXAMPLE"));
         assert!(looks_like_secret("AKLTZWI5YWJiYjY3NTNk"));
         // Codex 的 UUID 账号 id 不是密钥。
@@ -374,7 +379,11 @@ mod tests {
             .unwrap();
         // 自取的长名字不在仓库里：保留。
         registry
-            .upsert(account("gw", "internal-gateway-production-2026", serde_json::json!({})))
+            .upsert(account(
+                "gw",
+                "internal-gateway-production-2026",
+                serde_json::json!({}),
+            ))
             .unwrap();
 
         assert_eq!(repair_secret_labels(&registry, &store).unwrap(), 1);
@@ -384,7 +393,13 @@ mod tests {
             .into_iter()
             .map(|a| a.label)
             .collect();
-        assert_eq!(labels, vec!["DeepSeek".to_string(), "internal-gateway-production-2026".to_string()]);
+        assert_eq!(
+            labels,
+            vec![
+                "DeepSeek".to_string(),
+                "internal-gateway-production-2026".to_string()
+            ]
+        );
         // 幂等。
         assert_eq!(repair_secret_labels(&registry, &store).unwrap(), 0);
     }

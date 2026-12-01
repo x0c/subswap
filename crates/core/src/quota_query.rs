@@ -43,6 +43,10 @@ pub(crate) async fn raw_query_quota_with_retry(
 
         match result {
             Ok(quotas) => return Ok(quotas),
+            // 之前的重试可能已发过请求，不能把后续本地过期判断当成零请求失败。
+            Err(Error::QuotaCredentialExpired { message, .. }) if attempt > 1 => {
+                return Err(Error::QuotaFetch(message));
+            }
             Err(e) if attempt < max_attempts && !is_non_retryable_http_error(&e) => {
                 let retry_delay = retry_delay(cfg.fetch_retry_delay_ms, attempt);
                 tracing::debug!(
@@ -72,6 +76,9 @@ fn retry_delay(base_ms: u64, failed_attempt: u32) -> Duration {
 }
 
 fn is_non_retryable_http_error(error: &Error) -> bool {
+    if matches!(error, Error::QuotaCredentialExpired { .. }) {
+        return true;
+    }
     let text = error.to_string().to_ascii_lowercase();
     text.contains("401")
         || text.contains("403")

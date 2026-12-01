@@ -453,6 +453,14 @@ pub fn compact_policy_reason(reason: &str) -> String {
 /// 把 reqwest/底层错误压成一行用户友好短语。语义粗判，不需要精确分类。
 pub fn compact_error(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
+    // 429 的上游正文可能包含 401 或 re-login，限流不能误报成登录失效。
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        return "429 rate limited".into();
+    }
     if lower.contains("no keyring entry")
         || lower.contains("no matching entry")
         || lower.contains("no credentials")
@@ -488,9 +496,6 @@ pub fn compact_error(err: &str) -> String {
         || lower.contains("invalid authentication credentials")
     {
         return "401 auth failed".into();
-    }
-    if lower.contains("429") || lower.contains("rate limit") {
-        return "429 rate limited".into();
     }
     if lower.contains("timeout") {
         if let Some(attempts) = attempt_count(err) {
@@ -852,6 +857,10 @@ mod tests {
         );
         assert_eq!(
             compact_error("quota fetch: 429 rate limited: usage endpoint throttled"),
+            "429 rate limited"
+        );
+        assert_eq!(
+            compact_error("quota fetch: 429 rate limited: 401 unauthorized; re-login"),
             "429 rate limited"
         );
     }

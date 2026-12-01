@@ -50,6 +50,13 @@ pub trait Provider: Send + Sync {
     /// 实现允许返回 `Vec` 为空表示"暂无可查"，但应优先返回 status=Unknown 的占位。
     async fn query_quota(&self, id: &AccountId) -> Result<Vec<Quota>>;
 
+    /// 只读当前额度查询凭证的指纹（仅哈希摘要，不含明文）。
+    /// 仅对尚未发送任何请求的本地过期失败，协调器可在指纹变化后解除退避；
+    /// 已发出的请求及 429 仍遵守原有下限。默认返回 `None`。
+    async fn quota_credential_fingerprint(&self, _id: &AccountId) -> Option<String> {
+        None
+    }
+
     /// 投影当前请求所需的短期凭证，供受信本机客户端直接发起模型请求。
     /// 默认不支持；实现不得返回 refresh token，也不得在此方法里切换 active 账号。
     async fn request_credential(&self, _id: &AccountId) -> Result<Option<RequestCredential>> {

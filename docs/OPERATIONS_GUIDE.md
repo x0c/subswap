@@ -31,7 +31,7 @@ The installed macOS CLI showed its first cached quota in about 9 ms from a PTY, 
 - daemon 副作用：本地运行默认入口时如只做测试，优先设置 `SUBSWAP_NO_DAEMON=1`，避免留下后台进程。
 - Windows 只发布 `subswap.exe`，不构建 Unix-only 的 `subswapd`；CLI 与五个 Provider 由 Windows CI 实测。
 - 真实账号隔离：新增会触发 Claude OAuth、Codex 登录状态、Antigravity 钥匙串或 Cursor 命令行钥匙串的集成测试时，必须沿用 `crates/cli/tests/cli_surface.rs::isolated_subswap` 的隔离环境，特别是 `SUBSWAP_CLAUDE_KEYCHAIN_PATH`、`SUBSWAP_ANTIGRAVITY_KEYCHAIN_PATH` 与 `SUBSWAP_CURSOR_KEYCHAIN_PATH`。
-- macOS 钥匙串：测试用一次性 keychain，不得触碰真实 `Claude Code-credentials`、`gemini` / `antigravity` 或 `cursor-access-token` / `cursor-refresh-token` 登录钥匙串。
+- macOS 钥匙串：测试用一次性 keychain，不得触碰真实 `Claude Code-credentials`、`gemini` / `antigravity` 或 `cursor-access-token` / `cursor-refresh-token` 登录钥匙串。CLI surface 测试显式解锁这份临时 keychain，取消其休眠锁定并设置一小时超时，避免机器 dark wake 时出现 `In dark wake, no UI possible`；退出时删除临时 keychain，不改变用户登录钥匙串。
 
 Release uses `strip = true`. If the bundled `rust-objcopy` aborts with a missing LLVM dylib, follow the [shared Rust stripping readiness procedure](~/.config/agentsync/docs/AGENT_WORKSPACE_ENVIRONMENT_GUIDE.md#rust-release-stripping-missing-bundled-llvm-runtime), verify the selected tool executes, and rebuild. Do not accept an unverified strip step or disable the Release profile setting.
 
@@ -259,6 +259,7 @@ Shared optional acceptance procedures now live in the agent-friendly-cli skill (
 
 ## Release notes
 
+- [v1.17.4](releases/v1.17.4.md): security fix for secret-looking account labels, Antigravity recovery after native renewal, request-floor and rate-limit safeguards, and the active-renewal limitation.
 - [v1.17.1](releases/v1.17.1.md): the published Pi, Volcengine, Antigravity, custom API channel, `subswap auth` and `status --refresh` release, rebuilt on the supported `macos-15` runner image after GitHub retired `macos-14`.
 - [v1.17.0 draft](releases/v1.17.0.md): the same Pi, Volcengine, Antigravity, custom API channel, `subswap auth` and `status --refresh` changes; not publicly published because GitHub retired the `macos-14` runner image and cancelled both macOS builds. Superseded by v1.17.1.
 - [v1.16.6](releases/v1.16.6.md): quota windows ordered by real duration, duration tokens for non-standard lengths, and Codex/Kimi duration preservation. Includes five-target publication, anonymous download checks and published Mac installation evidence.

@@ -746,7 +746,19 @@ async fn collect_snapshots(
                     {
                         observed_at = status.observed_at;
                     }
-                    deadlines.insert(account.id.0.clone(), status.next_attempt_at);
+                    // 本地零请求失败遇到新凭证时允许立即采集；真实请求与 429 仍保留截止时间。
+                    let deadline = if status
+                        .next_attempt_at
+                        .is_some_and(|deadline| deadline > now)
+                        && status
+                            .preflight_credential_changed(provider.as_ref(), &account.id)
+                            .await
+                    {
+                        None
+                    } else {
+                        status.next_attempt_at
+                    };
+                    deadlines.insert(account.id.0.clone(), deadline);
                     if !status.quotas.is_empty() {
                         reset_quotas.insert(account.id.0.clone(), status.quotas);
                     }
@@ -1528,6 +1540,8 @@ mod tests {
         accounts: Vec<Account>,
         responses: Mutex<HashMap<String, VecDeque<Vec<Quota>>>>,
         calls: Mutex<Vec<String>>,
+        credential: Mutex<Option<String>>,
+        next_expired: Mutex<Option<String>>,
     }
 
     impl TestProvider {
@@ -1541,6 +1555,8 @@ mod tests {
                         .collect(),
                 ),
                 calls: Mutex::new(Vec::new()),
+                credential: Mutex::new(None),
+                next_expired: Mutex::new(None),
             }
         }
 
@@ -1596,6 +1612,12 @@ mod tests {
             let id = id.0.clone();
             Box::pin(async move {
                 self.calls.lock().unwrap().push(id.clone());
+                if let Some(fingerprint) = self.next_expired.lock().unwrap().take() {
+                    return Err(subswap_core::Error::QuotaCredentialExpired {
+                        message: "unauthorized: credential expired".into(),
+                        fingerprint,
+                    });
+                }
                 let mut responses = self.responses.lock().unwrap();
                 let queue = responses.entry(id).or_default();
                 if queue.len() > 1 {
@@ -1604,6 +1626,18 @@ mod tests {
                     Ok(queue.front().cloned().unwrap_or_default())
                 }
             })
+        }
+
+        fn quota_credential_fingerprint<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 AccountId,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.credential.lock().unwrap().clone() })
         }
     }
 
@@ -1636,6 +1670,53 @@ mod tests {
             status,
             note: None,
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_collects_when_native_credential_changes_after_local_expiry() {
+        let tmp = temp_dir("credential-renewed");
+        let cache_path = tmp.join("quota_cache.json");
+        let id = AccountId("active".into());
+        let mut responses = HashMap::new();
+        responses.insert(
+            id.0.clone(),
+            vec![vec![quota_with_reset(
+                &id.0,
+                20,
+                QuotaStatus::Ok,
+                Some(Utc::now() + chrono::Duration::hours(1)),
+            )]],
+        );
+        let provider = Arc::new(TestProvider::new(
+            vec![account("active", true, false)],
+            responses,
+        ));
+        *provider.credential.lock().unwrap() = Some("old".into());
+        *provider.next_expired.lock().unwrap() = Some("old".into());
+        let settings = subswap_core::settings::Settings::default();
+        subswap_core::collect_quota_at(provider.as_ref(), &id, &cache_path, &settings)
+            .await
+            .unwrap_err();
+        *provider.credential.lock().unwrap() = Some("new".into());
+
+        let mut registry = ProviderRegistry::new();
+        registry.register(provider.clone());
+        let account_registry = AccountRegistry::new(tmp.join("registry.toml"));
+        let mut adaptive = AdaptiveState::new();
+        let (snapshots, _) = collect_snapshots(
+            &registry,
+            &account_registry,
+            &mut adaptive,
+            &cache_path,
+            &settings,
+            0.99,
+        )
+        .await;
+        assert_eq!(provider.calls(), vec!["active", "active"]);
+        let active = &snapshots[0].accounts[0];
+        assert!(matches!(active.fetch_state, QuotaFetchState::Ready));
+        assert_eq!(active.quotas[0].used, 20);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

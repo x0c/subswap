@@ -357,7 +357,9 @@ mod tests {
     #[test]
     fn contains_value_matches_stored_secrets_only() {
         let (_dir, store) = temp_store();
-        store.set("claude", "deepseek", "api_key", "sk-fixture").unwrap();
+        store
+            .set("claude", "deepseek", "api_key", "sk-fixture")
+            .unwrap();
         assert!(store.contains_value("sk-fixture").unwrap());
         assert!(!store.contains_value("DeepSeek").unwrap());
         assert!(!store.contains_value("  ").unwrap());
