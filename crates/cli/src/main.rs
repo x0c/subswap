@@ -237,6 +237,7 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
 
     if matches!(cli.cmd, Some(Cmd::InternalDaemon)) {
