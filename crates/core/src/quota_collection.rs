@@ -1800,7 +1800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn success_record_within_floor_filters_expired_windows() {
+    async fn success_record_within_floor_handles_expired_windows() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_path = tmp.path().join("quota_cache.json");
         let provider = MockProvider::new("mock", Behavior::Success(vec![quota(1)]));
@@ -1808,9 +1808,14 @@ mod tests {
         let record_file = record_path(&coordination_dir(&cache_path), &account_stem("mock", "a"));
         let observed_at = Utc::now() - Duration::seconds(10);
         let floor = Utc::now() + Duration::seconds(60);
-        let mut expired = quota(99);
-        expired.window = QuotaWindow::FiveHour;
-        expired.reset_at = Some(Utc::now() - Duration::seconds(1));
+        let mut expired_5h = quota(99);
+        expired_5h.window = QuotaWindow::FiveHour;
+        expired_5h.status = QuotaStatus::Warn;
+        expired_5h.reset_at = Some(Utc::now() - Duration::seconds(1));
+
+        let mut expired_month = quota(80);
+        expired_month.window = QuotaWindow::Month;
+        expired_month.reset_at = Some(Utc::now() - Duration::seconds(1));
 
         write_record(
             &record_file,
@@ -1818,7 +1823,7 @@ mod tests {
                 state: CollectionState::Success,
                 observed_at: Some(observed_at),
                 next_attempt_at: Some(floor),
-                quotas: vec![quota(7), expired.clone()],
+                quotas: vec![quota(7), expired_5h, expired_month],
                 ..Record::default()
             },
         )
@@ -1829,8 +1834,12 @@ mod tests {
             .unwrap();
         assert_eq!(provider.calls(), 0);
         assert_eq!(reading.observed_at, observed_at);
-        assert_eq!(reading.quotas.len(), 1);
+        assert_eq!(reading.quotas.len(), 2);
         assert_eq!(reading.quotas[0].used, 7);
+        assert_eq!(reading.quotas[1].window, QuotaWindow::FiveHour);
+        assert_eq!(reading.quotas[1].used, 0);
+        assert_eq!(reading.quotas[1].status, QuotaStatus::Ok);
+        assert_eq!(reading.quotas[1].reset_at, None);
 
         // 全部窗口都已 reset：不能把旧记录伪装成当前成功结果。
         let mut fully_expired = quota(88);

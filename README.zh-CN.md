@@ -132,7 +132,7 @@ CLI 已在 macOS、Linux 和 Windows CI 中测试。请安装需要使用的原�
 
 `subswap autoswap off` 会同时关闭默认命令与后台进程的自动换号；`subswap autoswap on` 则开启。手动选择后有可配置的宽限期，期间暂停自动换号。
 
-当前账号的额度仍在查询、查询失败或缓存已过期时，会保留当前账号。通常，达到额度阈值后会选择一个可用账号。如果当前账号额度已用尽，且暂时没有其他可用账号，subswap 会优先切换到最快重置恢复的那个账号。阈值与时间设置见[配置说明](docs/CONFIG.md)。
+当前账号的额度仍在查询、查询失败或缓存已过期时，会保留当前账号。通常，达到额度阈值后会选择一个可用账号。如果当前账号额度已用尽，且暂时没有其他可用账号，subswap 会优先切换到最快重置的账号。阈值与时间设置见[配置说明](docs/CONFIG.md)。
 
 后台进程仅支持 Unix。Linux 在运行 `subswap` 时自动启动；macOS 需要设置 `SUBSWAP_AUTO_DAEMON=1`；Windows 使用前台 CLI。`SUBSWAP_NO_DAEMON=1` 只阻止自动启动后台进程，不会停止已运行的进程，也不会关闭前台命令中的自动换号。
 
@@ -187,14 +187,14 @@ Cursor 支持通过桌面版或 CLI 导入账号、切换账号与查询额度�
 
 ## 🧩 AI 编程工具链里的相关工具
 
-如果你每天在多个 AI 编程助手之间切换，看看这套本地优先工具链的其余部分：
+如果你每天同时使用多个 AI 编程助手，也可以看看这套本地优先工具链的其他项目：
 
 | 仓库 | 说明 |
 | :--- | :--- |
 | **[corral](https://github.com/corral-dev/corral)** | 在终端会话管理器里并排跑 Claude Code、Codex、OpenCode、Cursor 和 Pi，再从 iPhone 或 Mac 上继续。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 以一份本地源统一同步 `AGENTS.md`、`CLAUDE.md`、skills 和 MCP 配置到各编程助手。 |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 可导航的项目知识库 skills（`doc-init`、`doc-update`、`doc-compact`），让 coding agent 不再每个会话都重新认识你的仓库。 |
-| **[sesskit](https://github.com/x0c/sesskit)** | 从磁盘解析、导出本地 Claude Code、Codex CLI 和 Cursor 会话记录文件。 |
+| **[seshkit](https://github.com/x0c/seshkit)** | 从磁盘解析、导出本地 Claude Code、Codex CLI 和 Cursor 会话记录文件。 |
 
 ## 许可证
 

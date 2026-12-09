@@ -118,7 +118,7 @@ eval "$(subswap env codex/bob@example.com)"
 | Claude Code(OAuth) | 지원 | 지원 | 지원 | 지원 | 커스텀 API 엔드포인트는 수동 선택만 지원. |
 | Codex(ChatGPT 로그인) | 지원 | 지원 | 지원 | 지원 | 글로벌 전환 후 기존 Codex 세션을 다시 시작. |
 | Kimi Code | 지원 | 지원 | 지원 | 지원 | 네이티브 클라이언트 로그인 후 가져오기. |
-| Cursor 데스크톱 / CLI | 지원 | 지원 | 지원 | 미지원 | 데스크톱 전환은 앱 재시작을 조정. |
+| Cursor 데스크톱 / CLI | 지원 | 지원 | 지원 | 미지원 | 데스크톱 전환 시 앱을 다시 시작합니다. |
 | OpenCode Console | 지원 | 지원 | 지원 | 미지원 | 공식 Console 계정 사이에서만 자동 전환. |
 | OpenCode Go API key | 지원 | 지원 | 미지원 | V1만 | V2 키 선택은 공식 클라이언트 이용. |
 | Command Code | 지원 | 지원 | 지원 | 지원 | 네이티브 클라이언트 로그인 후 가져오기. |
@@ -192,7 +192,7 @@ Cursor는 데스크톱 또는 CLI 자격 증명으로 가져오기, 전환, 사�
 | **[corral](https://github.com/corral-dev/corral)** | 터미널 세션 관리자에서 Claude Code, Codex, OpenCode, Cursor, Pi를 나란히 실행하고 iPhone이나 Mac에서 이어서 작업합니다. |
 | **[agentsync](https://github.com/x0c/agentsync)** | 하나의 로컬 소스에서 `AGENTS.md`, `CLAUDE.md`, skills, MCP 설정을 각 코딩 에이전트로 동기화합니다. |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 탐색 가능한 프로젝트 지식 베이스 skills(`doc-init`, `doc-update`, `doc-compact`)로 매 세션 저장소를 다시 파악하지 않게 해줍니다. |
-| **[sesskit](https://github.com/x0c/sesskit)** | 디스크에서 로컬 Claude Code, Codex CLI, Cursor 세션 기록 파일을 파싱·내보냅니다. |
+| **[seshkit](https://github.com/x0c/seshkit)** | 디스크에서 로컬 Claude Code, Codex CLI, Cursor 세션 기록 파일을 파싱·내보냅니다. |
 
 ## 라이선스
 

@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Quota, QuotaWindow};
+use crate::model::{Quota, QuotaStatus, QuotaWindow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedEntry {
@@ -164,17 +164,14 @@ impl QuotaCache {
             .map(|entry| entry.cached_at)
     }
 
-    /// 获取仍有效的缓存快照，已过期的窗口被过滤。
-    /// 若所有窗口都过期或无缓存，返回 None。
+    /// 获取仍有效的缓存快照。
+    ///
+    /// 5h 窗口若缓存的 `reset_at` 已到点，默认视为已重置为 100% 余量；
+    /// 其它过期窗口被过滤。若没有任何有效窗口或无缓存，返回 None。
     pub fn get(&self, provider: &str, account_id: &str) -> Option<ValidEntry> {
         let entry = self.entries.get(&cache_key(provider, account_id))?;
         let now = Utc::now();
-        let valid_quotas: Vec<Quota> = entry
-            .quotas
-            .iter()
-            .filter(|q| !quota_expired(q, entry.cached_at, now))
-            .cloned()
-            .collect();
+        let valid_quotas = current_quotas(&entry.quotas, entry.cached_at, now);
         if valid_quotas.is_empty() {
             return None;
         }
@@ -184,7 +181,7 @@ impl QuotaCache {
         })
     }
 
-    /// 若缓存足够新(`cached_at` 距今 < `max_age`)且仍有有效窗口，返回快照；否则 None。
+    /// 若缓存足够新(`cached_at` 距今 < `max_age`)且没有任何窗口已过 reset/TTL，返回快照；否则 None。
     /// 用于「缓存节流」：够新就直接复用、跳过真实 quota 查询，避免高频打 usage 端点。
     ///
     /// 最近一次失败是鉴权/缺凭据时不复用成功缓存：那些数字往往是串号或已作废令牌留下的，
@@ -204,9 +201,18 @@ impl QuotaCache {
             return None;
         }
         let entry = self.entries.get(&key)?;
-        let age = Utc::now() - entry.cached_at;
+        let now = Utc::now();
+        let age = now - entry.cached_at;
         // age 为负(时钟回拨/未来时间戳)时视为「不新鲜」,保守地重新查询。
         if age < Duration::zero() || age >= Duration::from_std(max_age).ok()? {
+            return None;
+        }
+        // 只要存在已过 reset/TTL 的窗口，就不再视作新鲜缓存命中，交给协调器按节奏重查。
+        if entry
+            .quotas
+            .iter()
+            .any(|q| quota_expired(q, entry.cached_at, now))
+        {
             return None;
         }
         self.get(provider, account_id)
@@ -634,10 +640,10 @@ pub fn is_authentication_failure(error: &str) -> bool {
         || lower.contains("belong to another")
 }
 
-/// 过滤掉在 `now` 已经 reset/过期的窗口。
-///
-/// 协调器复用持久记录里的成功结果时必须走这里：记录仍在最短请求间隔内，不代表
-/// 其中的 5h/7d 窗口没有 reset；过期窗口不能继续作为当前余量展示或参与决策。
+/// 将缓存/持久记录里的窗口投影到 `now`：
+/// - 未过期窗口原样保留；
+/// - 5h 窗口若缓存的 `reset_at` 已到点且有有效上限，默认视为已重置为 100% 余量；
+/// - 其它已过期窗口被过滤，避免继续展示或使用旧余量。
 pub(crate) fn current_quotas(
     quotas: &[Quota],
     observed_at: DateTime<Utc>,
@@ -645,9 +651,31 @@ pub(crate) fn current_quotas(
 ) -> Vec<Quota> {
     quotas
         .iter()
-        .filter(|quota| !quota_expired(quota, observed_at, now))
-        .cloned()
+        .filter_map(|quota| effective_quota(quota, observed_at, now))
         .collect()
+}
+
+fn effective_quota(q: &Quota, cached_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<Quota> {
+    if !quota_expired(q, cached_at, now) {
+        return Some(q.clone());
+    }
+    if is_reset_due_five_hour(q, now) {
+        return Some(Quota {
+            used: 0,
+            status: QuotaStatus::Ok,
+            reset_at: None,
+            ..q.clone()
+        });
+    }
+    None
+}
+
+/// 5h 窗口带有明确重置倒计时且已到点，网络未拉取成功时默认视为已重置为 100% 余量。
+fn is_reset_due_five_hour(q: &Quota, now: DateTime<Utc>) -> bool {
+    matches!(q.window, QuotaWindow::FiveHour)
+        && q.limit > 0
+        && !matches!(q.status, QuotaStatus::Unknown)
+        && q.reset_at.is_some_and(|reset_at| reset_at <= now)
 }
 
 /// 判断单个 quota 窗口是否已失效。
@@ -1124,21 +1152,71 @@ mod tests {
     }
 
     #[test]
-    fn current_quotas_drops_reset_windows() {
+    fn current_quotas_defaults_reset_due_five_hour_to_full_and_drops_other_expired() {
         let observed_at = Utc::now() - Duration::minutes(1);
         let now = Utc::now();
         let future = Quota {
             reset_at: Some(now + Duration::hours(1)),
             ..sample_quota()
         };
-        let expired = Quota {
+        let expired_5h = Quota {
             window: QuotaWindow::FiveHour,
+            used: 95,
+            limit: 100,
+            status: QuotaStatus::Warn,
             reset_at: Some(now - Duration::seconds(1)),
             ..sample_quota()
         };
-        let kept = current_quotas(&[future, expired], observed_at, now);
-        assert_eq!(kept.len(), 1);
+        let expired_7d = Quota {
+            window: QuotaWindow::SevenDay,
+            used: 80,
+            limit: 100,
+            reset_at: Some(now - Duration::seconds(1)),
+            ..sample_quota()
+        };
+        let kept = current_quotas(&[future, expired_5h, expired_7d], observed_at, now);
+        assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].window, QuotaWindow::SevenDay);
+        assert_eq!(kept[0].used, 10);
+        assert_eq!(kept[1].window, QuotaWindow::FiveHour);
+        assert_eq!(kept[1].used, 0);
+        assert_eq!(kept[1].status, QuotaStatus::Ok);
+        assert_eq!(kept[1].reset_at, None);
+    }
+
+    #[test]
+    fn expired_five_hour_without_reset_at_still_drops_and_fresh_does_not_hit_reset_due() {
+        let now = Utc::now();
+        let old_observed = now - Duration::hours(6);
+        let ttl_expired_5h = Quota {
+            window: QuotaWindow::FiveHour,
+            used: 60,
+            limit: 100,
+            reset_at: None,
+            ..sample_quota()
+        };
+        assert!(current_quotas(&[ttl_expired_5h], old_observed, now).is_empty());
+
+        let mut cache = QuotaCache::default();
+        let reset_due_5h = Quota {
+            window: QuotaWindow::FiveHour,
+            used: 100,
+            limit: 100,
+            status: QuotaStatus::Exhausted,
+            reset_at: Some(now - Duration::seconds(5)),
+            ..sample_quota()
+        };
+        cache.set_at("claude", "a@x.com", vec![reset_due_5h], now - Duration::seconds(10));
+        // fresh() 不把已到 reset 点的窗口当作新鲜命中，以便允许重查。
+        assert!(cache
+            .fresh("claude", "a@x.com", std::time::Duration::from_secs(90))
+            .is_none());
+        // get() 回退展示时将已到 reset 点的 5h 窗口默认视为 100% 余量。
+        let fallback = cache.get("claude", "a@x.com").unwrap();
+        assert_eq!(fallback.quotas.len(), 1);
+        assert_eq!(fallback.quotas[0].used, 0);
+        assert_eq!(fallback.quotas[0].status, QuotaStatus::Ok);
+        assert_eq!(fallback.quotas[0].reset_at, None);
     }
 
     #[test]

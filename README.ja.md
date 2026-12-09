@@ -118,7 +118,7 @@ eval "$(subswap env codex/bob@example.com)"
 | Claude Code（OAuth） | 対応 | 対応 | 対応 | 対応 | カスタム API エンドポイントは手動選択のみ。 |
 | Codex（ChatGPT ログイン） | 対応 | 対応 | 対応 | 対応 | グローバル切り替え後は既存の Codex セッションを再起動。 |
 | Kimi Code | 対応 | 対応 | 対応 | 対応 | ネイティブクライアントでログイン後に取り込み。 |
-| Cursor デスクトップ / CLI | 対応 | 対応 | 対応 | 非対応 | デスクトップの切り替えはアプリ再起動を調整。 |
+| Cursor デスクトップ / CLI | 対応 | 対応 | 対応 | 非対応 | デスクトップ版の切り替え時はアプリを再起動します。 |
 | OpenCode Console | 対応 | 対応 | 対応 | 非対応 | 自動切り替えは公式 Console アカウント間のみ。 |
 | OpenCode Go API key | 対応 | 対応 | 非対応 | V1 のみ | V2 のキー選択は公式クライアント経由。 |
 | Command Code | 対応 | 対応 | 対応 | 対応 | ネイティブクライアントでログイン後に取り込み。 |
@@ -192,7 +192,7 @@ Cursor はデスクトップまたは CLI の認証情報を使った取り込�
 | **[corral](https://github.com/corral-dev/corral)** | ターミナルのセッションマネージャーで Claude Code、Codex、OpenCode、Cursor、Pi を並べて実行し、iPhone や Mac から続けられます。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 1 つのローカルソースから `AGENTS.md`、`CLAUDE.md`、skills、MCP 設定を各コーディングエージェントへ同期します。 |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | ナビゲート可能なプロジェクト知識ベース skills（`doc-init`、`doc-update`、`doc-compact`）。毎セッションのリポジトリ再探索を減らします。 |
-| **[sesskit](https://github.com/x0c/sesskit)** | ローカルの Claude Code、Codex CLI、Cursor セッション履歴ファイルをディスクから解析・エクスポートします。 |
+| **[seshkit](https://github.com/x0c/seshkit)** | ローカルの Claude Code、Codex CLI、Cursor セッション履歴ファイルをディスクから解析・エクスポートします。 |
 
 ## ライセンス
 
