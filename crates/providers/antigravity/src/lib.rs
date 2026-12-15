@@ -182,7 +182,7 @@ impl AntigravityProvider {
             && self.store.get(PROVIDER_ID, &id.0, STORE_FIELD)?.is_some()
         {
             self.capture_blob_into_owner(&id, &blob)?;
-            self.registry.set_active(PROVIDER_ID, &id)?;
+            self.registry.align_active(PROVIDER_ID, &id)?;
             return self
                 .registry
                 .find(PROVIDER_ID, &id)?
@@ -280,14 +280,12 @@ impl AntigravityProvider {
             return Ok(());
         };
         let id = AccountId(id_str);
-        if let Some(existing) = self.registry.find(PROVIDER_ID, &id)? {
-            if self.store.get(PROVIDER_ID, &id.0, STORE_FIELD)?.is_some() {
-                self.capture_blob_into_owner(&id, &live)?;
-                if !existing.active {
-                    self.registry.set_active(PROVIDER_ID, &id)?;
-                }
-                return Ok(());
-            }
+        if self.registry.find(PROVIDER_ID, &id)?.is_some()
+            && self.store.get(PROVIDER_ID, &id.0, STORE_FIELD)?.is_some()
+        {
+            self.capture_blob_into_owner(&id, &live)?;
+            self.registry.align_active(PROVIDER_ID, &id)?;
+            return Ok(());
         }
         let _ = self.store_account(live, Some(true))?;
         Ok(())

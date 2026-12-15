@@ -80,6 +80,9 @@ impl AccountRegistry {
             account.extra.retain(|_, value| strip_json_nulls(value));
         }
         let serialized = toml::to_string_pretty(&RegistryFile { accounts })?;
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(serialized.as_str()) {
+            return Ok(());
+        }
         let tmp = self
             .path
             .with_extension(format!("toml.{}.tmp", std::process::id()));
@@ -190,6 +193,38 @@ impl AccountRegistry {
             });
         }
         self.save(&all)
+    }
+
+    /// 仅将指定账号的 `active` 标记与原生客户端对齐（不刷新 `last_used_at`，不触发切换保护）。
+    ///
+    /// 若目标账号已是该 Provider 唯一激活项，直接返回 `Ok(false)` 且不写盘；
+    /// 实际变更时落盘并返回 `Ok(true)`。
+    pub fn align_active(&self, provider: &str, id: &AccountId) -> Result<bool> {
+        let mut all = self.load()?;
+        let mut found = false;
+        let mut changed = false;
+        for a in &mut all {
+            if a.provider == provider {
+                let is_target = a.id == *id;
+                if is_target {
+                    found = true;
+                }
+                if a.active != is_target {
+                    a.active = is_target;
+                    changed = true;
+                }
+            }
+        }
+        if !found {
+            return Err(Error::AccountNotFound {
+                provider: provider.into(),
+                id: id.to_string(),
+            });
+        }
+        if changed {
+            self.save(&all)?;
+        }
+        Ok(changed)
     }
 }
 
@@ -355,5 +390,32 @@ mod tests {
         let actives: Vec<_> = all.iter().filter(|a| a.active).collect();
         assert_eq!(actives.len(), 1);
         assert_eq!(actives[0].id.0, "b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_save_and_align_active_skip_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = AccountRegistry::new(tmp.path().join("registry.toml"));
+        reg.upsert(make_account("claude", "a")).unwrap();
+        reg.upsert(make_account("claude", "b")).unwrap();
+        assert!(reg.align_active("claude", &AccountId("b".into())).unwrap());
+
+        let inode_before = std::fs::metadata(reg.path()).unwrap().ino();
+        // 已是唯一激活项时 align_active 返回 false 且不写盘、不改 last_used_at。
+        assert!(!reg.align_active("claude", &AccountId("b".into())).unwrap());
+        assert_eq!(std::fs::metadata(reg.path()).unwrap().ino(), inode_before);
+        assert!(reg
+            .find("claude", &AccountId("b".into()))
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_none());
+
+        // 内容完全一致时 save 也不重写文件。
+        let all = reg.load().unwrap();
+        reg.save(&all).unwrap();
+        assert_eq!(std::fs::metadata(reg.path()).unwrap().ino(), inode_before);
     }
 }

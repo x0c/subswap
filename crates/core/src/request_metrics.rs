@@ -6,16 +6,23 @@
 //!
 //! 设计边界：
 //! - 写入走 `flock` + 读改写 + 临时文件原子替换，CLI/daemon 多进程可安全合并。
-//! - 计数器、状态码、账号/Porvider 条目和最近一小时分钟桶全部有上限。
+//! - 进程内可选开启缓冲聚合模式（daemon / CLI 启用）：高频事件先在内存中按维度与分钟桶聚合，
+//!   由调用方按周期或退出前批量刷盘一次，避免单次事件反复整文件重写造成写放大。
+//! - 落盘前自动清理所有维度超过 60 分钟的过期分钟桶，并省略零值字段与冗余 `totals.minutes`
+//!   （`schema_version = 1` 与反序列化 `#[serde(default)]` 前后向完全兼容）。
+//! - 计数器、状态码、账号/Provider 条目和最近一小时分钟桶全部有上限。
 //! - 每个 scope 保留自己的分钟桶；`snapshot()` 额外计算 `last_hour`，避免把生命周期
 //!   累计值误当成过去一小时。
 //! - `snapshot()` 是纯只读：不建目录、不建锁文件、不修复损坏文件。
 //! - 写入是可丢弃的遥测：任何 IO/解析失败都不会影响额度查询主路径。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -37,6 +44,37 @@ const MAX_STATUSES: usize = 32;
 const UNATTRIBUTED: &str = "unattributed";
 /// 测试与采集器可显式指定文件路径的隐藏环境变量；必须是绝对路径。
 const PATH_ENV: &str = "SUBSWAP_REQUEST_METRICS_PATH";
+/// 进程内缓冲聚合键数量安全上限；达到上限时提前刷盘，避免长时间未刷导致内存增长。
+const MAX_PENDING_KEYS: usize = 4096;
+
+/// 是否对默认生产路径启用进程内聚合缓冲（daemon / CLI 启用；单元测试与 `with_sink` 默认直写）。
+static BUFFERED_MODE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PendingKey {
+    provider: String,
+    account: String,
+    minute: i64,
+    event: Event,
+    status: Option<u16>,
+}
+
+#[derive(Debug, Default)]
+struct PendingBatch {
+    counts: BTreeMap<PendingKey, u64>,
+    latest_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default)]
+struct BufferState {
+    batches: HashMap<PathBuf, PendingBatch>,
+    last_flush: Option<Instant>,
+}
+
+fn buffer() -> &'static Mutex<BufferState> {
+    static BUFFER: OnceLock<Mutex<BufferState>> = OnceLock::new();
+    BUFFER.get_or_init(|| Mutex::new(BufferState::default()))
+}
 
 tokio::task_local! {
     /// 单元测试/显式调用方的一次性落盘目标，避免碰到真实用户目录。
@@ -53,6 +91,15 @@ struct RequestCounters {
     native_rpc_complete: u64,
 }
 
+impl RequestCounters {
+    fn is_empty(&self) -> bool {
+        self.http_start == 0
+            && self.http_complete == 0
+            && self.native_rpc_start == 0
+            && self.native_rpc_complete == 0
+    }
+}
+
 /// 采集器事件计数器。与请求计数分开，避免把缓存命中/合并误读成上游请求。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,6 +110,17 @@ struct CollectionCounters {
     cache_hit: u64,
     coalesced: u64,
     deferred: u64,
+}
+
+impl CollectionCounters {
+    fn is_empty(&self) -> bool {
+        self.collection_start == 0
+            && self.collection_success == 0
+            && self.collection_failure == 0
+            && self.cache_hit == 0
+            && self.coalesced == 0
+            && self.deferred == 0
+    }
 }
 
 /// 一个窗口内的请求/采集汇总（用于快照的 `last_hour`）。
@@ -130,7 +188,7 @@ impl Default for State {
 }
 
 /// 固定事件集合；未知事件直接丢弃，避免把任意字符串变成磁盘键。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
     HttpStart,
     HttpComplete,
@@ -162,11 +220,52 @@ impl Event {
     }
 }
 
+/// 开启或关闭进程内聚合缓冲模式。
+///
+/// 开启后，默认生产路径上的 [`record`] 先在内存中按维度与分钟桶聚合，由调用方通过
+/// [`flush`] / [`flush_if_due`] 批量落盘一次；`with_sink` / `record_at` 显式路径仍直写。
+pub fn set_buffered_mode(enabled: bool) {
+    BUFFERED_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// 将进程内尚未落盘的聚合计数立即合并写入磁盘；无待写数据时不触碰文件系统。
+pub async fn flush() {
+    let drained = drain_buffer(None);
+    if drained.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || flush_batches_sync(drained)).await;
+}
+
+/// 若存在待写计数且距上次刷盘已达 `min_interval`（或尚未刷过盘），则批量合并落盘一次。
+/// 无待写数据或未到间隔时不触碰文件系统。
+pub async fn flush_if_due(min_interval: Duration) {
+    let drained = drain_buffer(Some(min_interval));
+    if drained.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || flush_batches_sync(drained)).await;
+}
+
 /// 记录一次请求/采集事件。路径解析失败或写入失败时静默跳过，不阻塞调用方。
 pub async fn record(provider: &str, account_id: &str, event: &str, status: Option<u16>) {
-    let Some(path) = sink_path() else {
+    if let Ok(path) = SINK.try_with(Clone::clone) {
+        record_at(&path, provider, account_id, event, status).await;
+        return;
+    }
+    let Some(path) = default_or_env_sink_path() else {
         return;
     };
+    if BUFFERED_MODE.load(Ordering::Relaxed) {
+        let Some(event) = Event::parse(event) else {
+            return;
+        };
+        let overflow = buffer_event(&path, provider, account_id, event, status, Utc::now());
+        if !overflow.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || flush_batches_sync(overflow)).await;
+        }
+        return;
+    }
     record_at(&path, provider, account_id, event, status).await;
 }
 
@@ -237,6 +336,107 @@ where
 // 落盘与合并
 // ---------------------------------------------------------------------------
 
+fn buffer_event(
+    path: &Path,
+    provider: &str,
+    account: &str,
+    event: Event,
+    status: Option<u16>,
+    now: DateTime<Utc>,
+) -> HashMap<PathBuf, PendingBatch> {
+    let provider = provider_key(provider);
+    let key = PendingKey {
+        account: account_key(&provider, account),
+        provider,
+        minute: now.timestamp().div_euclid(60),
+        event,
+        status: status.filter(|code| (100..=599).contains(code)),
+    };
+    let Ok(mut guard) = buffer().lock() else {
+        return HashMap::new();
+    };
+    let batch = guard.batches.entry(path.to_path_buf()).or_default();
+    let entry = batch.counts.entry(key).or_insert(0);
+    *entry = entry.saturating_add(1);
+    batch.latest_at = Some(match batch.latest_at {
+        Some(prev) if prev > now => prev,
+        _ => now,
+    });
+    let total_keys: usize = guard.batches.values().map(|b| b.counts.len()).sum();
+    if total_keys >= MAX_PENDING_KEYS {
+        guard.last_flush = Some(Instant::now());
+        std::mem::take(&mut guard.batches)
+    } else {
+        HashMap::new()
+    }
+}
+
+fn drain_buffer(min_interval: Option<Duration>) -> HashMap<PathBuf, PendingBatch> {
+    let Ok(mut guard) = buffer().lock() else {
+        return HashMap::new();
+    };
+    if guard.batches.is_empty() {
+        return HashMap::new();
+    }
+    if let (Some(min_interval), Some(last_flush)) = (min_interval, guard.last_flush) {
+        if last_flush.elapsed() < min_interval {
+            return HashMap::new();
+        }
+    }
+    guard.last_flush = Some(Instant::now());
+    std::mem::take(&mut guard.batches)
+}
+
+fn flush_batches_sync(batches: HashMap<PathBuf, PendingBatch>) {
+    for (path, batch) in batches {
+        if batch.counts.is_empty() {
+            continue;
+        }
+        if let Err(err) = flush_batch_at(&path, &batch) {
+            tracing::debug!(err = %err, "batched request metrics flush skipped");
+        }
+    }
+}
+
+fn flush_batch_at(path: &Path, batch: &PendingBatch) -> std::io::Result<()> {
+    if batch.counts.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = lock_path(path);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock_exclusive()?;
+    let result = (|| {
+        let mut state = load_locked(path)?;
+        let latest = batch.latest_at.unwrap_or_else(Utc::now);
+        for (key, count) in &batch.counts {
+            let bucket_ts = DateTime::<Utc>::from_timestamp(key.minute.saturating_mul(60), 0)
+                .unwrap_or(latest);
+            apply_event_count(
+                &mut state,
+                &key.provider,
+                &key.account,
+                key.event,
+                key.status,
+                *count,
+                bucket_ts,
+            );
+        }
+        state.updated_at = latest.timestamp_millis();
+        prune_expired_minutes(&mut state, latest);
+        write_atomic(path, &state)
+    })();
+    let _ = fs2::FileExt::unlock(&lock);
+    result
+}
+
 fn record_sync(
     path: &Path,
     provider: &str,
@@ -258,11 +458,14 @@ fn record_sync(
         .write(true)
         .open(&lock_path)?;
     lock.lock_exclusive()?;
-    let mut state = load_locked(path)?;
-    apply_event(&mut state, &provider, &account, event, status, now);
-    write_atomic(path, &state)?;
+    let result = (|| {
+        let mut state = load_locked(path)?;
+        apply_event(&mut state, &provider, &account, event, status, now);
+        prune_expired_minutes(&mut state, now);
+        write_atomic(path, &state)
+    })();
     let _ = fs2::FileExt::unlock(&lock);
-    Ok(())
+    result
 }
 
 /// 持锁读取；解析失败或旧版本时隔离旧文件并从一个干净状态继续。
@@ -302,44 +505,89 @@ fn apply_event(
     status: Option<u16>,
     now: DateTime<Utc>,
 ) {
+    apply_event_count(state, provider, account, event, status, 1, now);
+}
+
+fn apply_event_count(
+    state: &mut State,
+    provider: &str,
+    account: &str,
+    event: Event,
+    status: Option<u16>,
+    count: u64,
+    now: DateTime<Utc>,
+) {
+    if count == 0 {
+        return;
+    }
     if state.schema_version != SCHEMA_VERSION {
         *state = State::default();
     }
     let now_ms = now.timestamp_millis();
     let now_secs = now.timestamp();
     let minute = now.timestamp().div_euclid(60);
-    state.updated_at = now_ms;
+    if now_ms > state.updated_at {
+        state.updated_at = now_ms;
+    }
 
-    state.totals.last_seen = now_secs;
+    state.totals.last_seen = state.totals.last_seen.max(now_secs);
     state.totals.last_hour = None;
-    bump(&mut state.totals, event, status);
-    bump_minutes(&mut state.totals.minutes, minute, event, status);
+    bump_by(&mut state.totals, event, status, count);
+    bump_minutes_by(&mut state.totals.minutes, minute, event, status, count);
 
     let provider_scope = scope_mut(&mut state.providers, provider.to_string(), MAX_PROVIDERS);
-    provider_scope.last_seen = now_secs;
+    provider_scope.last_seen = provider_scope.last_seen.max(now_secs);
     provider_scope.last_hour = None;
-    bump(provider_scope, event, status);
-    bump_minutes(&mut provider_scope.minutes, minute, event, status);
+    bump_by(provider_scope, event, status, count);
+    bump_minutes_by(&mut provider_scope.minutes, minute, event, status, count);
 
     let account_scope = scope_mut(&mut state.accounts, account.to_string(), MAX_ACCOUNTS);
-    account_scope.last_seen = now_secs;
+    account_scope.last_seen = account_scope.last_seen.max(now_secs);
     account_scope.last_hour = None;
-    bump(account_scope, event, status);
-    bump_minutes(&mut account_scope.minutes, minute, event, status);
+    bump_by(account_scope, event, status, count);
+    bump_minutes_by(&mut account_scope.minutes, minute, event, status, count);
 
-    bump_minutes(&mut state.minutes, minute, event, status);
+    bump_minutes_by(&mut state.minutes, minute, event, status, count);
+}
+
+/// 落盘前全局裁剪所有维度的过期分钟桶，防止历史不活跃账号长期拖大文件体积。
+fn prune_expired_minutes(state: &mut State, now: DateTime<Utc>) {
+    let now_minute = now.timestamp().div_euclid(60);
+    let cutoff = now_minute - (MAX_MINUTES as i64 - 1);
+    prune_bucket_vec(&mut state.minutes, cutoff);
+    prune_bucket_vec(&mut state.totals.minutes, cutoff);
+    for scope in state.providers.values_mut() {
+        prune_bucket_vec(&mut scope.minutes, cutoff);
+    }
+    for scope in state.accounts.values_mut() {
+        prune_bucket_vec(&mut scope.minutes, cutoff);
+    }
+}
+
+fn prune_bucket_vec(minutes: &mut Vec<MinuteBucket>, cutoff: i64) {
+    minutes.retain(|bucket| bucket.minute >= cutoff);
+    if minutes.len() > MAX_MINUTES {
+        let excess = minutes.len() - MAX_MINUTES;
+        minutes.drain(..excess);
+    }
 }
 
 /// 更新一个维度的分钟桶；排序、去重并裁剪到最近 `MAX_MINUTES` 个。
-fn bump_minutes(minutes: &mut Vec<MinuteBucket>, minute: i64, event: Event, status: Option<u16>) {
+fn bump_minutes_by(
+    minutes: &mut Vec<MinuteBucket>,
+    minute: i64,
+    event: Event,
+    status: Option<u16>,
+    count: u64,
+) {
     if let Some(bucket) = minutes.iter_mut().find(|bucket| bucket.minute == minute) {
-        bump_bucket(bucket, event, status);
+        bump_bucket_by(bucket, event, status, count);
     } else {
         let mut bucket = MinuteBucket {
             minute,
             ..MinuteBucket::default()
         };
-        bump_bucket(&mut bucket, event, status);
+        bump_bucket_by(&mut bucket, event, status, count);
         minutes.push(bucket);
     }
     minutes.sort_by_key(|bucket| bucket.minute);
@@ -350,73 +598,76 @@ fn bump_minutes(minutes: &mut Vec<MinuteBucket>, minute: i64, event: Event, stat
     }
 }
 
-fn bump(scope: &mut Scope, event: Event, status: Option<u16>) {
-    bump_parts(
+fn bump_by(scope: &mut Scope, event: Event, status: Option<u16>, count: u64) {
+    bump_parts_by(
         &mut scope.requests,
         &mut scope.collections,
         &mut scope.statuses,
         event,
         status,
+        count,
     );
 }
 
-fn bump_bucket(bucket: &mut MinuteBucket, event: Event, status: Option<u16>) {
-    bump_parts(
+fn bump_bucket_by(bucket: &mut MinuteBucket, event: Event, status: Option<u16>, count: u64) {
+    bump_parts_by(
         &mut bucket.requests,
         &mut bucket.collections,
         &mut bucket.statuses,
         event,
         status,
+        count,
     );
 }
 
-fn bump_parts(
+fn bump_parts_by(
     requests: &mut RequestCounters,
     collections: &mut CollectionCounters,
     statuses: &mut BTreeMap<String, u64>,
     event: Event,
     status: Option<u16>,
+    count: u64,
 ) {
     match event {
-        Event::HttpStart => requests.http_start = requests.http_start.saturating_add(1),
+        Event::HttpStart => requests.http_start = requests.http_start.saturating_add(count),
         Event::HttpComplete => {
-            requests.http_complete = requests.http_complete.saturating_add(1);
+            requests.http_complete = requests.http_complete.saturating_add(count);
             if let Some(code) = status.filter(|code| (100..=599).contains(code)) {
-                add_status(statuses, code);
+                add_status_by(statuses, code, count);
             }
         }
         Event::NativeRpcStart => {
-            requests.native_rpc_start = requests.native_rpc_start.saturating_add(1)
+            requests.native_rpc_start = requests.native_rpc_start.saturating_add(count)
         }
         Event::NativeRpcComplete => {
-            requests.native_rpc_complete = requests.native_rpc_complete.saturating_add(1)
+            requests.native_rpc_complete = requests.native_rpc_complete.saturating_add(count)
         }
         Event::CollectionStart => {
-            collections.collection_start = collections.collection_start.saturating_add(1)
+            collections.collection_start = collections.collection_start.saturating_add(count)
         }
         Event::CollectionSuccess => {
-            collections.collection_success = collections.collection_success.saturating_add(1)
+            collections.collection_success = collections.collection_success.saturating_add(count)
         }
         Event::CollectionFailure => {
-            collections.collection_failure = collections.collection_failure.saturating_add(1)
+            collections.collection_failure = collections.collection_failure.saturating_add(count)
         }
-        Event::CacheHit => collections.cache_hit = collections.cache_hit.saturating_add(1),
-        Event::Coalesced => collections.coalesced = collections.coalesced.saturating_add(1),
-        Event::Deferred => collections.deferred = collections.deferred.saturating_add(1),
+        Event::CacheHit => collections.cache_hit = collections.cache_hit.saturating_add(count),
+        Event::Coalesced => collections.coalesced = collections.coalesced.saturating_add(count),
+        Event::Deferred => collections.deferred = collections.deferred.saturating_add(count),
     }
 }
 
-fn add_status(statuses: &mut BTreeMap<String, u64>, code: u16) {
+fn add_status_by(statuses: &mut BTreeMap<String, u64>, code: u16, count: u64) {
     let key = code.to_string();
-    if let Some(count) = statuses.get_mut(&key) {
-        *count = count.saturating_add(1);
+    if let Some(existing) = statuses.get_mut(&key) {
+        *existing = existing.saturating_add(count);
         return;
     }
     if statuses.len() < MAX_STATUSES - 1 {
-        statuses.insert(key, 1);
+        statuses.insert(key, count);
     } else {
         let other = statuses.entry("other".into()).or_insert(0);
-        *other = other.saturating_add(1);
+        *other = other.saturating_add(count);
     }
 }
 
@@ -433,8 +684,162 @@ fn scope_mut(scopes: &mut BTreeMap<String, Scope>, key: String, cap: usize) -> &
     scopes.entry(key).or_default()
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// 紧凑落盘视图：省略零值字段、空桶与冗余的 `totals.minutes`（顶层 `minutes` 已保存同一份）。
+///
+/// 保持 `schema_version = 1`；所有字段在 `State` 上均带有 `#[serde(default)]`，
+/// 新旧版本二进制均可无损反序列化，`snapshot()` 对外输出 schema 完全不变。
+#[derive(Serialize)]
+struct DiskRequestCounters {
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    http_start: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    http_complete: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    native_rpc_start: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    native_rpc_complete: u64,
+}
+
+impl From<&RequestCounters> for DiskRequestCounters {
+    fn from(src: &RequestCounters) -> Self {
+        Self {
+            http_start: src.http_start,
+            http_complete: src.http_complete,
+            native_rpc_start: src.native_rpc_start,
+            native_rpc_complete: src.native_rpc_complete,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiskCollectionCounters {
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    collection_start: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    collection_success: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    collection_failure: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    cache_hit: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    coalesced: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    deferred: u64,
+}
+
+impl From<&CollectionCounters> for DiskCollectionCounters {
+    fn from(src: &CollectionCounters) -> Self {
+        Self {
+            collection_start: src.collection_start,
+            collection_success: src.collection_success,
+            collection_failure: src.collection_failure,
+            cache_hit: src.cache_hit,
+            coalesced: src.coalesced,
+            deferred: src.deferred,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiskMinuteBucket<'a> {
+    minute: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<DiskRequestCounters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collections: Option<DiskCollectionCounters>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    statuses: &'a BTreeMap<String, u64>,
+}
+
+impl<'a> From<&'a MinuteBucket> for DiskMinuteBucket<'a> {
+    fn from(src: &'a MinuteBucket) -> Self {
+        Self {
+            minute: src.minute,
+            requests: (!src.requests.is_empty()).then(|| (&src.requests).into()),
+            collections: (!src.collections.is_empty()).then(|| (&src.collections).into()),
+            statuses: &src.statuses,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiskScope<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<DiskRequestCounters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collections: Option<DiskCollectionCounters>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    statuses: &'a BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    last_seen: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    minutes: Vec<DiskMinuteBucket<'a>>,
+}
+
+impl<'a> DiskScope<'a> {
+    fn from_scope(src: &'a Scope, include_minutes: bool) -> Self {
+        let minutes = if include_minutes {
+            src.minutes.iter().map(DiskMinuteBucket::from).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            requests: (!src.requests.is_empty()).then(|| (&src.requests).into()),
+            collections: (!src.collections.is_empty()).then(|| (&src.collections).into()),
+            statuses: &src.statuses,
+            last_seen: src.last_seen,
+            minutes,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiskState<'a> {
+    schema_version: u32,
+    updated_at: i64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    corrupt_resets: u64,
+    totals: DiskScope<'a>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    providers: BTreeMap<&'a str, DiskScope<'a>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    accounts: BTreeMap<&'a str, DiskScope<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    minutes: Vec<DiskMinuteBucket<'a>>,
+}
+
+impl<'a> DiskState<'a> {
+    fn from_state(src: &'a State) -> Self {
+        Self {
+            schema_version: src.schema_version,
+            updated_at: src.updated_at,
+            corrupt_resets: src.corrupt_resets,
+            totals: DiskScope::from_scope(&src.totals, false),
+            providers: src
+                .providers
+                .iter()
+                .map(|(k, v)| (k.as_str(), DiskScope::from_scope(v, true)))
+                .collect(),
+            accounts: src
+                .accounts
+                .iter()
+                .map(|(k, v)| (k.as_str(), DiskScope::from_scope(v, true)))
+                .collect(),
+            minutes: src.minutes.iter().map(DiskMinuteBucket::from).collect(),
+        }
+    }
+}
+
 fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let bytes = serde_json::to_vec(&DiskState::from_state(state)).map_err(std::io::Error::other)?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -466,7 +871,6 @@ fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
 }
 
 fn next_temp_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -495,6 +899,10 @@ fn sink_path() -> Option<PathBuf> {
     if let Ok(path) = SINK.try_with(Clone::clone) {
         return Some(path);
     }
+    default_or_env_sink_path()
+}
+
+fn default_or_env_sink_path() -> Option<PathBuf> {
     if let Some(path) = env_path() {
         return Some(path);
     }
@@ -1126,5 +1534,100 @@ mod tests {
         let snap = snapshot_at(&path);
         assert_eq!(snap["minutes"].as_array().unwrap().len(), MAX_MINUTES);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn write_prunes_stale_minutes_across_inactive_accounts_and_compacts_disk_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(48);
+
+        // 先写一个 48 小时前的老账号事件，随后写入另一个活跃账号。
+        record_sync(&path, "codex", "stale-acct", Event::HttpStart, None, old).unwrap();
+        record_sync(
+            &path,
+            "codex",
+            "stale-acct",
+            Event::HttpComplete,
+            Some(200),
+            old,
+        )
+        .unwrap();
+        record_sync(
+            &path,
+            "claude",
+            "fresh-acct",
+            Event::CollectionStart,
+            None,
+            now,
+        )
+        .unwrap();
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // 过期账号的分钟桶已在落盘时被裁剪，不再拖大文件；但其生命周期总量完整保留。
+        let stale_key = account_key("codex", "stale-acct");
+        let stale_raw = &raw["accounts"][&stale_key];
+        assert!(
+            stale_raw.get("minutes").is_none(),
+            "stale account should not persist expired minutes: {stale_raw}"
+        );
+        assert_eq!(stale_raw["requests"]["http_start"], json!(1));
+        assert_eq!(stale_raw["requests"]["http_complete"], json!(1));
+        assert!(
+            stale_raw["requests"].get("native_rpc_start").is_none(),
+            "zero fields should be omitted on disk: {stale_raw}"
+        );
+        // totals.minutes 与顶层 minutes 重复，落盘应省略；snapshot() 仍完整还原。
+        assert!(raw["totals"].get("minutes").is_none());
+
+        let snap = snapshot_at(&path);
+        assert_eq!(snap["available"], json!(true));
+        assert_eq!(snap["totals"]["requests"]["http_start"], json!(1));
+        assert_eq!(snap["totals"]["collections"]["collection_start"], json!(1));
+        assert_eq!(
+            snap["totals"]["last_hour"]["collections"]["collection_start"],
+            json!(1)
+        );
+        assert_eq!(snap["totals"]["last_hour"]["requests"]["http_start"], json!(0));
+        assert_eq!(snap["totals"]["minutes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batched_flush_merges_events_in_single_write_and_skips_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        let now = Utc::now();
+
+        let mut batch = PendingBatch::default();
+        for _ in 0..5 {
+            let key = PendingKey {
+                provider: "claude".into(),
+                account: account_key("claude", "acct"),
+                minute: now.timestamp().div_euclid(60),
+                event: Event::HttpComplete,
+                status: Some(200),
+            };
+            *batch.counts.entry(key).or_insert(0) += 1;
+        }
+        batch.latest_at = Some(now);
+
+        flush_batch_at(&path, &batch).unwrap();
+        let snap = snapshot_at(&path);
+        assert_eq!(snap["totals"]["requests"]["http_complete"], json!(5));
+        assert_eq!(snap["totals"]["statuses"]["200"], json!(5));
+        assert_eq!(
+            snap["totals"]["last_hour"]["requests"]["http_complete"],
+            json!(5)
+        );
+        assert_eq!(
+            snap["providers"]["claude"]["last_hour"]["statuses"]["200"],
+            json!(5)
+        );
+
+        // 空批次不创建任何文件。
+        let untouched = dir.path().join("untouched").join("request_metrics.json");
+        flush_batch_at(&untouched, &PendingBatch::default()).unwrap();
+        assert!(!untouched.exists());
     }
 }

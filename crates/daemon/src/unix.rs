@@ -55,6 +55,9 @@ use state::DaemonState;
 /// 一行 warn 只会淹没日志，并不能提供新信息。
 const PROVIDER_WARN_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+/// 请求遥测聚合刷盘的最小间隔：避免高频采集事件逐次整文件重写 `request_metrics.json`。
+const METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 跨轮次保留的调度状态：已知 reset 去重、告警节流。
 struct AdaptiveState {
     reset_tracker: ResetTracker,
@@ -116,6 +119,9 @@ pub async fn run() -> Result<()> {
     }
     write_pid(&pid_path, process::id())?;
     tracing::info!(pid = process::id(), "subswapd started");
+    // 开启进程内聚合缓冲：多账号采集事件先在内存合并，按最小间隔（及退出前）批量刷盘，
+    // 消除逐事件重写 `request_metrics.json` 带来的 GB 级日均磁盘写放大。
+    request_metrics::set_buffered_mode(true);
 
     // 凭证后端：明文文件 + 旧钥匙串懒迁移（与 CLI 一致，避免 macOS 钥匙串授权框）。
     let store = Arc::new(FileStore::with_legacy_keyring(
@@ -222,6 +228,9 @@ pub async fn run() -> Result<()> {
             }
         };
 
+        // 周期性批量落盘本轮聚合的请求遥测；无新事件或未到间隔时不触碰磁盘。
+        request_metrics::flush_if_due(METRICS_FLUSH_INTERVAL).await;
+
         // 3. 既有活跃 / 空闲节奏 + 自适应到期 + 已知 reset 唤醒取最小值。
         //    空闲时不被普通自适应到期提前唤醒（保持「用户没在用就少打请求」），
         //    但已知 reset 仍可把睡眠缩短到 reset + 配置延迟。
@@ -258,7 +267,8 @@ pub async fn run() -> Result<()> {
         }
     }
 
-    // best-effort 清理 PID 文件(锁会随进程退出自动释放)。
+    // 优雅退出前刷出最后一批进程内遥测计数；再 best-effort 清理 PID 文件。
+    request_metrics::flush().await;
     let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }

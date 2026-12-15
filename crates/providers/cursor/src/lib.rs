@@ -284,7 +284,7 @@ impl CursorProvider {
             });
         };
         self.capture_live_into_store(&live)?;
-        self.registry.set_active(PROVIDER_ID, &owner.id)?;
+        self.registry.align_active(PROVIDER_ID, &owner.id)?;
         self.registry
             .find(PROVIDER_ID, &owner.id)?
             .ok_or_else(|| Error::AccountNotFound {

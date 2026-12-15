@@ -364,7 +364,7 @@ impl PiProvider {
             accounts.push(account);
         }
         if let Some(account) = &active {
-            self.registry.set_active(PROVIDER_ID, &account.id)?;
+            self.registry.align_active(PROVIDER_ID, &account.id)?;
         }
         Ok(accounts)
     }

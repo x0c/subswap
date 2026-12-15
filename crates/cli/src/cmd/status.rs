@@ -115,6 +115,9 @@ impl StatusStream {
     }
 
     pub async fn emit(&self) -> Result<()> {
+        if self.include_metrics {
+            request_metrics::flush().await;
+        }
         let last = Arc::clone(&self.last);
         let include_metrics = self.include_metrics;
         tokio::task::spawn_blocking(move || {

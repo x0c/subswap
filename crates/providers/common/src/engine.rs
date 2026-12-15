@@ -302,7 +302,7 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
     pub fn sync_active_metadata(&self, label_hint: Option<String>) -> Result<Account> {
         if let Some(id) = self.runtime.active_account_override(&self.home) {
             if let Some(account) = self.registry.find(self.runtime.id(), &id)? {
-                self.registry.set_active(self.runtime.id(), &id)?;
+                self.registry.align_active(self.runtime.id(), &id)?;
                 return Ok(account);
             }
         }
@@ -321,10 +321,10 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
             })
             .unwrap_or(false);
         if has_blob {
-            // 已有可切换副本：只更新 active 标记，不重写 blob。
+            // 已有可切换副本：只对齐 active 标记，不重写 blob，也不刷新 last_used_at。
             let pid = meta.primary_id.clone().unwrap();
             let id = AccountId(pid);
-            self.registry.set_active(self.runtime.id(), &id)?;
+            self.registry.align_active(self.runtime.id(), &id)?;
             return self.registry.find(self.runtime.id(), &id)?.ok_or_else(|| {
                 Error::AccountNotFound {
                     provider: self.runtime.id().into(),

@@ -270,6 +270,16 @@ async fn main() -> Result<()> {
         tracing::warn!(err = %e, "load config failed; using built-in defaults");
     }
 
+    // 短生命周期 CLI 命令也启用遥测聚合缓冲，避免单次 `subswap` 几十个事件反复重写整文件；
+    // 命令返回前统一刷盘一次。
+    subswap_core::request_metrics::set_buffered_mode(true);
+    let result = run_cli(cli).await;
+    subswap_core::request_metrics::flush().await;
+    result
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
+
     let stream = match &cli.cmd {
         Some(Cmd::Status {
             no_metrics,
@@ -369,6 +379,9 @@ async fn main() -> Result<()> {
             ..
         }) => {
             cmd::default::refresh(&ctx, stream.as_ref()).await?;
+            if !no_metrics {
+                subswap_core::request_metrics::flush().await;
+            }
             if stream.is_none() {
                 cmd::status::run(cli.json, !no_metrics).await?;
             }

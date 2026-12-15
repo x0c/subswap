@@ -188,6 +188,9 @@ impl CredentialStore for FileStore {
             .map_err(|e| Error::Credential(format!("lock credentials failed: {e}")))?;
         let result = (|| {
             let mut map = self.read_map()?;
+            if map.get(&key).map(String::as_str) == Some(value) {
+                return Ok(());
+            }
             map.insert(key.clone(), value.to_string());
             self.write_map(&map)
         })();
@@ -250,7 +253,9 @@ impl CredentialStore for FileStore {
             .map_err(|e| Error::Credential(format!("lock credentials failed: {e}")))?;
         let result = (|| {
             let mut map = self.read_map()?;
-            map.remove(&key);
+            if map.remove(&key).is_none() {
+                return Ok(());
+            }
             self.write_map(&map)
         })();
         let _ = FileExt::unlock(&lock);
@@ -412,6 +417,31 @@ mod tests {
                 .get("test-no-legacy", "nobody-63c3c24d", "missing_field")
                 .unwrap(),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_set_and_missing_delete_skip_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, store) = temp_store();
+        store.set("claude", "a@x.com", "f", "same-value").unwrap();
+        let inode_before = std::fs::metadata(&store.path).unwrap().ino();
+
+        // 相同值重复 set 不应新建临时文件并 rename。
+        store.set("claude", "a@x.com", "f", "same-value").unwrap();
+        assert_eq!(std::fs::metadata(&store.path).unwrap().ino(), inode_before);
+
+        // 删除不存在的键也不应重写文件。
+        store.delete("claude", "missing@x.com", "f").unwrap();
+        assert_eq!(std::fs::metadata(&store.path).unwrap().ino(), inode_before);
+
+        // 值变化时正常原子替换。
+        store.set("claude", "a@x.com", "f", "new-value").unwrap();
+        assert_ne!(std::fs::metadata(&store.path).unwrap().ino(), inode_before);
+        assert_eq!(
+            store.get("claude", "a@x.com", "f").unwrap(),
+            Some("new-value".to_string())
         );
     }
 }

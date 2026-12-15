@@ -2,6 +2,7 @@
 
 | 文档 | 何时该读 |
 |---|---|
+| [`subswap __daemon` disk write amplification (~8.5 GB/day)](2026-12-15-daemon-disk-write-amplification.md) | `subswap __daemon` shows GB/day disk writes, `request_metrics.json` grows past tens of KB, or `credentials.json`/`registry.toml` rewrite every daemon cycle; read before changing `request_metrics` persistence/buffering or `FileStore`/`AccountRegistry` write guards. |
 | [Default entry prints an API key stored as the account label](2026-11-30-default-entry-prints-api-key-label.md) | Bare `subswap` / `subswap --json` shows `sk-…` in the account column, `registry.toml` holds a key as `label`, or changing account-name rendering, `add-api --name`, or the `status --json` `display_label` contract. |
 | [Antigravity quota says `needs re-login` while `agy` is signed in](2026-11-30-antigravity-quota-needs-re-login.md) | Expired access token, status-line evidence and policy limits, plus recovery from an invalid coordination record caused by temporary isolation. |
 | [Pi 火山渠道只能选到一个模型](2026-11-16-pi-volcengine-single-model.md) | Pi 的 `subswap-volcengine` 只列出一行（通常 `kimi-k3.1-pro`）、方舟的 DeepSeek/GLM/Doubao 模型选不到；或想用 `add-api pi --preset volcengine --model` 加模型、结果选择器没变/多出重复账号前必读。含 `enabledModels` 过滤、channel#model 不参与选型、单模型 provider 的根因与目录化修复。 |

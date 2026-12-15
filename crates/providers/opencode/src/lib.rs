@@ -140,7 +140,7 @@ impl OpencodeApiKeyProvider {
                     accounts.push(account);
                 }
                 if let Some(account) = &active {
-                    self.registry.set_active(API_KEY_PROVIDER_ID, &account.id)?;
+                    self.registry.align_active(API_KEY_PROVIDER_ID, &account.id)?;
                 } else {
                     self.clear_active_keys()?;
                 }
@@ -493,7 +493,7 @@ impl OpencodeProvider {
             }
         }
         if let Some(account) = &active {
-            self.registry.set_active(PROVIDER_ID, &account.id)?;
+            self.registry.align_active(PROVIDER_ID, &account.id)?;
         }
         Ok(active)
     }
