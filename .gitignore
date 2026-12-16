@@ -40,3 +40,5 @@ design/icon/explorations/
 
 # Swift build artifacts
 .build/
+
+.corral-pastes/
