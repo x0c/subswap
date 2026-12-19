@@ -193,7 +193,7 @@ If you run multiple AI coding agents daily, check out the rest of the local-firs
 | :--- | :--- |
 | **[corral](https://github.com/corral-dev/corral)** | Run Claude Code, Codex, OpenCode, Cursor & Pi side-by-side in a terminal session manager, then continue from iPhone or Mac. |
 | **[agentsync](https://github.com/x0c/agentsync)** | Sync `AGENTS.md`, `CLAUDE.md`, skills, and MCP configs across coding agents from one local source of truth. |
-| **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | Navigable project knowledge base skills (`doc-init`, `doc-update`, `doc-compact`) so coding agents don't rediscover your repo every session. |
+| **[repomem](https://github.com/x0c/repomem)** | Navigable project memory toolkit (`repomem-xray`, `repomem-sync`, `repomem-compact`) so coding agents don't rediscover your repo every session. |
 | **[seshkit](https://github.com/x0c/seshkit)** | Parse and export local Claude Code, Codex CLI, and Cursor session transcript files from disk. |
 
 ## License

@@ -193,7 +193,7 @@ Cursor 支持通过桌面版或 CLI 导入账号、切换账号与查询额度�
 | :--- | :--- |
 | **[corral](https://github.com/corral-dev/corral)** | 在终端会话管理器里并排跑 Claude Code、Codex、OpenCode、Cursor 和 Pi，再从 iPhone 或 Mac 上继续。 |
 | **[agentsync](https://github.com/x0c/agentsync)** | 以一份本地源统一同步 `AGENTS.md`、`CLAUDE.md`、skills 和 MCP 配置到各编程助手。 |
-| **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 可导航的项目知识库 skills（`doc-init`、`doc-update`、`doc-compact`），让 coding agent 不再每个会话都重新认识你的仓库。 |
+| **[repomem](https://github.com/x0c/repomem)** | 可导航的项目记忆工具套件（`repomem-xray`、`repomem-sync`、`repomem-compact`），让 coding agent 不再每个会话都重新认识你的仓库。 |
 | **[seshkit](https://github.com/x0c/seshkit)** | 从磁盘解析、导出本地 Claude Code、Codex CLI 和 Cursor 会话记录文件。 |
 
 ## 许可证

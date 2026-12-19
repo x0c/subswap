@@ -201,7 +201,7 @@ docs/                     中文项目文档
 | [docs/superpowers/specs/2026-07-17-kimi-provider-and-shared-engine-design.md](~/Codes/Subswap/docs/superpowers/specs/2026-07-17-kimi-provider-and-shared-engine-design.md) | 追溯 2026-07-17 Kimi Provider / 文件型共享引擎**历史设计决策**时可读；日常改代码以 PROVIDER_KB 与 ARCHITECTURE 为准。不读历史稿不会挡日常开发 |
 | [docs/superpowers/plans/2026-07-17-kimi-provider-and-shared-engine.md](~/Codes/Subswap/docs/superpowers/plans/2026-07-17-kimi-provider-and-shared-engine.md) | 仅追溯同日实现清单 / 验收步骤时可读；日常无需翻阅。权威行为与现状以 PROVIDER_KB、ARCHITECTURE、源码为准 |
 
-## 领域地图（doc-init）
+## 领域地图
 
 <!-- 覆盖度复核基线：2026-06-29 · 源码指纹 扫描 91 文件 / Rust 45 / 5 子模块 · 基线提交 73cb6d8 -->
 
