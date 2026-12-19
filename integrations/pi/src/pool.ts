@@ -52,6 +52,7 @@ type LastFailure =
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000;
 const AUTH_COOLDOWN_MS = 60_000;
+const OVERLOAD_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 
 export function newPoolState(): PoolState {
@@ -85,24 +86,37 @@ function quotaResetAt(account: SubswapAccount, now: number): number | undefined 
 }
 
 export function classifyAccountFailure(message: string, status?: number): boolean {
-	if (status === 401 || status === 402 || status === 429) return true;
+	if (status === 401 || status === 402 || status === 429 || status === 529) return true;
 	if (status === 403) {
 		return /quota|credit|billing|balance|budget|funds|overdue|rate.?limit|unauthorized|forbidden|invalid.*(?:key|token)|authentication|go.?usage.?limit|free.?usage.?limit|budget.?limit/i.test(message);
 	}
 	// 2xx 只表示流已建立，额度拒绝仍可能来自流内；明确的其它 HTTP 错误不按文字误切。
 	if (status !== undefined && (status < 200 || status >= 300)) return false;
-	return /\b(?:401|402|429)\b|\busage[ _]limit[ _](?:has[ _]been[ _])?(?:reached|exceeded)\b|(?:go|free)[ _]usage[ _]limit(?:error|[ _](?:has[ _]been[ _])?(?:reached|exceeded))|budget.?limit|budget policy.*reached|accountquotaexceeded|quota.?exceed|creditlimitexceeded|insufficient.*(?:credit|quota|balance|funds)|account.?budget.?exceeded|invoice.*overdue|resource_exhausted|rate.?limit|invalid.*(?:api.?key|token)|authentication_error|unauthorized/i.test(message);
+	return /\b(?:401|402|429|529)\b|too[ _-]+many[ _-]+requests|overloaded(?:_error)?|(?:requests?|tokens?)[ _-]+per[ _-]+minute|\bthrottl(?:ed|ing)\b|\busage[ _]limit[ _](?:has[ _]been[ _])?(?:reached|exceeded)\b|(?:go|free)[ _]usage[ _]limit(?:error|[ _](?:has[ _]been[ _])?(?:reached|exceeded))|budget.?limit|budget policy.*reached|accountquotaexceeded|quota.?exceed|creditlimitexceeded|insufficient.*(?:credit|quota|balance|funds)|account.?budget.?exceeded|invoice.*overdue|resource_exhausted|rate.?limit|invalid.*(?:api.?key|token)|authentication_error|unauthorized/i.test(message);
 }
 
 export function cooldownFor(message: string, status: number | undefined, headers: Record<string, string> | undefined, now: number): number {
-	const base = status === 401 || status === 403 ? AUTH_COOLDOWN_MS : DEFAULT_COOLDOWN_MS;
-	const value = headerValue(headers, "retry-after");
-	if (!value) return now + base;
-	const seconds = Number(value);
-	const retryAt = Number.isFinite(seconds) && seconds >= 0
-		? now + Math.min(seconds * 1000, MAX_COOLDOWN_MS)
-		: Date.parse(value);
-	return Number.isFinite(retryAt) ? Math.max(now + base, Math.min(retryAt, now + MAX_COOLDOWN_MS)) : now + base;
+	const base = status === 401 || status === 403
+		? AUTH_COOLDOWN_MS
+		: status === 529
+			? OVERLOAD_COOLDOWN_MS
+			: DEFAULT_COOLDOWN_MS;
+	const retryAfter = headerValue(headers, "retry-after");
+	if (retryAfter) {
+		const seconds = Number(retryAfter);
+		const retryAt = Number.isFinite(seconds) && seconds >= 0
+			? now + Math.min(seconds * 1000, MAX_COOLDOWN_MS)
+			: Date.parse(retryAfter);
+		return Number.isFinite(retryAt) ? Math.max(now + base, Math.min(retryAt, now + MAX_COOLDOWN_MS)) : now + base;
+	}
+	const retryAfterMs = headerValue(headers, "retry-after-ms");
+	if (retryAfterMs) {
+		const ms = Number(retryAfterMs);
+		if (Number.isFinite(ms) && ms >= 0) {
+			return Math.max(now + base, now + Math.min(ms, MAX_COOLDOWN_MS));
+		}
+	}
+	return now + base;
 }
 
 /**

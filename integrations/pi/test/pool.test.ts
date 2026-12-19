@@ -546,3 +546,30 @@ test("classifyAccountFailure matches OpenCode Go and Console refusals and skips 
 		false,
 	);
 });
+
+
+test("HTTP 529 overload and stream throttle phrases rotate with shorter overload cooldown and retry-after-ms", async () => {
+	assert.equal(classifyAccountFailure("Overloaded", 529), true);
+	assert.equal(classifyAccountFailure("Too Many Requests", undefined), true);
+	assert.equal(classifyAccountFailure("overloaded_error: upstream busy", 200), true);
+	assert.equal(classifyAccountFailure("Exceeded requests per minute limit", undefined), true);
+	assert.equal(classifyAccountFailure("Request throttled by gateway", 200), true);
+	assert.equal(cooldownFor("overloaded", 529, undefined, 1_000), 61_000);
+	assert.equal(cooldownFor("quota", 429, { "retry-after-ms": "450000" }, 1_000), 451_000);
+	assert.equal(cooldownFor("quota", 429, { "Retry-After-Ms": "30000" }, 1_000), 301_000);
+
+	const run = fixture((reqModel, _ctx, options) => {
+		const stream = createAssistantMessageEventStream();
+		queueMicrotask(() => {
+			if (options?.apiKey === "secret-a") {
+				startAndError(stream, "529 overloaded_error", 529, reqModel, options);
+			} else {
+				success(stream, "recovered after 529");
+			}
+		});
+		return stream;
+	});
+	const result = await run.complete();
+	assert.equal(result.stopReason, "stop");
+	assert.deepEqual(run.attempts.map((a) => a.key), ["secret-a", "secret-b"]);
+});
