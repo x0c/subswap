@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/x0c/subswap/actions/workflows/ci.yml"><img src="https://github.com/x0c/subswap/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/x0c/subswap/actions/workflows/release.yml"><img src="https://github.com/x0c/subswap/actions/workflows/release.yml/badge.svg" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/x0c/subswap" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
 </p>
 
 <p align="center">
@@ -198,4 +198,4 @@ If you run multiple AI coding agents daily, check out the rest of the local-firs
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MITNC-1.0 — see [LICENSE](LICENSE).

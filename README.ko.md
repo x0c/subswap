@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/x0c/subswap/actions/workflows/ci.yml"><img src="https://github.com/x0c/subswap/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/x0c/subswap/actions/workflows/release.yml"><img src="https://github.com/x0c/subswap/actions/workflows/release.yml/badge.svg" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/x0c/subswap" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
 </p>
 
 <p align="center">
@@ -196,4 +196,4 @@ Cursor는 데스크톱 또는 CLI 자격 증명으로 가져오기, 전환, 사�
 
 ## 라이선스
 
-MIT — [LICENSE](LICENSE)를 참고하세요.
+MITNC-1.0 — [LICENSE](LICENSE)를 참고하세요.

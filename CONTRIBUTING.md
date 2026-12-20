@@ -50,4 +50,4 @@ Do not report a vulnerability in a public issue. Follow [SECURITY.md](SECURITY.m
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the [MITNC-1.0 License](LICENSE).

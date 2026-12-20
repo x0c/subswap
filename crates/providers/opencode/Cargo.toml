@@ -3,7 +3,7 @@ name = "subswap-provider-opencode"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 subswap-core = { workspace = true }
