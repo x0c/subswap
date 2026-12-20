@@ -72,6 +72,13 @@ cargo update --workspace --offline
 cargo build --locked --release -p subswap-cli -p subswap-daemon
 ```
 
+单命令原子发版脚本（`scripts/release.py`，无第三方依赖，每条命令输出单行 JSON 回执，自动推进 workspace `Cargo.toml` 版本与检查）：
+
+```bash
+python3 scripts/release.py check
+python3 scripts/release.py ship --version v1.2.3 [--dry-run] [--skip-push]
+```
+
 快速开发安装（仅 `subswap` CLI，不含 daemon）：
 
 ```bash
