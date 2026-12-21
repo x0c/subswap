@@ -19,6 +19,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
 </p>
 
+<!-- no-claude-badge:start -->
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/Anthropic_Claude-Prohibited-dc2626.svg" alt="Anthropic Claude: Prohibited" /></a>
+</p>
+<!-- no-claude-badge:end -->
+
 <p align="center">
   <img src="docs/images/demo-swap.gif" width="920" alt="Sample terminal demo: list accounts, then subswap swap to another Codex login without logging out">
 </p>
