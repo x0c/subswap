@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Consume stdin refs from git pre-push
+cat >/dev/null || true
+
+if [ "${SUBSWAP_SKIP_PUSH_GATE:-0}" = "1" ]; then
+  echo "[pre-push] Skipping push gate (SUBSWAP_SKIP_PUSH_GATE=1)"
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+echo "[pre-push] Running Rust CI parity checks (clippy, core/daemon/cli unit tests)..."
+cargo clippy --workspace --all-targets -- -D warnings
+SUBSWAP_NO_DAEMON=1 cargo test -p subswap-core -p subswap-daemon -p subswap-cli --lib --bins --quiet
+
+if [ -d integrations/pi/node_modules ] && command -v npm >/dev/null 2>&1; then
+  echo "[pre-push] Running Pi extension tests..."
+  (cd integrations/pi && npm test --silent)
+fi
+
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx 'x86_64-pc-windows-gnu'; then
+  echo "[pre-push] Running cross-platform check (x86_64-pc-windows-gnu)..."
+  cargo check --workspace --target x86_64-pc-windows-gnu --quiet
+fi
