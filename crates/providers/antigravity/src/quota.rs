@@ -943,6 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_quota_stops_after_first_complete_base() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -993,6 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_quota_429_returns_immediately_without_trying_next_base() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use std::io::{Read, Write};
         use std::net::TcpListener;
 

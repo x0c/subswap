@@ -20,4 +20,5 @@ base64 = "0.22"
 fs2 = { workspace = true }
 
 [dev-dependencies]
+rustls = { workspace = true }
 tempfile = "3"

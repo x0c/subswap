@@ -1613,6 +1613,7 @@ dependencies = [
  "chrono",
  "fs2",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
