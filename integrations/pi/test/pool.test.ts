@@ -573,3 +573,13 @@ test("HTTP 529 overload and stream throttle phrases rotate with shorter overload
 	assert.equal(result.stopReason, "stop");
 	assert.deepEqual(run.attempts.map((a) => a.key), ["secret-a", "secret-b"]);
 });
+
+test("classifyAccountFailure matches Individual quota reached, Request blocked, and Codex usage limit", () => {
+	assert.equal(classifyAccountFailure("Antigravity Individual quota reached"), true);
+	assert.equal(classifyAccountFailure("Codex error: Request blocked"), true);
+	assert.equal(classifyAccountFailure("Codex error: Request blocked", 403), true);
+	assert.equal(classifyAccountFailure("You've hit your usage limit for Codex/ChatGPT Plus"), true);
+	assert.equal(classifyAccountFailure("usage_limit_reached", 200), true);
+	assert.equal(classifyAccountFailure("network socket hang up"), false);
+	assert.equal(classifyAccountFailure("Internal server error", 500), false);
+});
